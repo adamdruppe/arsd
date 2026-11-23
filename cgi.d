@@ -4833,10 +4833,20 @@ class CgiFiber : arsd.core.SchedulableTask {
 	}
 
 	void run() {
-		scope(failure)
-			if(connection)
-				connection.close();
-		handler(connection, rs);
+		import arsd.core;
+		try {
+			handler(connection, rs);
+		} catch(Throwable t) {
+			logSwallowedException(t);
+			if(connection) {
+				try
+					connection.close();
+				catch(Throwable t2) {
+					logSwallowedException(t2);
+				}
+			}
+		}
+		// let it terminate
 	}
 }
 
