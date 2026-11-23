@@ -627,18 +627,8 @@ version(Posix) {
 		} else version(OpenBSD) {
 			// I never implemented the fancy stuff there either
 		} else {
-			version=with_breaking_cgi_features;
 			version=with_addon_servers;
 		}
-	}
-}
-
-version(Windows) {
-	version(minimal) {
-
-	} else {
-		// not too concerned about gdc here since the mingw version is fairly new as well
-		version=with_breaking_cgi_features;
 	}
 }
 
@@ -2864,7 +2854,6 @@ class Cgi {
 	}
 
 	// if it is in test mode; triggers mock sessions. Used by CgiTester
-	version(with_breaking_cgi_features)
 	private CgiTester testInProcess;
 
 	/* Hooks for redirecting input and output */
@@ -3009,7 +2998,6 @@ Cgi dummyCgi(Cgi.RequestMethod method = Cgi.RequestMethod.GET, string url = null
 /++
 	A helper test class for request handler unittests.
 +/
-version(with_breaking_cgi_features)
 class CgiTester {
 	private {
 		SessionObject[TypeInfo] mockSessions;
@@ -3984,18 +3972,13 @@ class AuthorizationRequiredException : Exception {
 
 private alias AliasSeq(T...) = T;
 
-version(with_breaking_cgi_features)
-mixin(q{
-	template ThisFor(alias t) {
-		static if(__traits(isStaticFunction, t)) {
-			alias ThisFor = AliasSeq!();
-		} else {
-			alias ThisFor = __traits(parent, t);
-		}
+template ThisFor(alias t) {
+	static if(__traits(isStaticFunction, t)) {
+		alias ThisFor = AliasSeq!();
+	} else {
+		alias ThisFor = __traits(parent, t);
 	}
-});
-else
-	alias ThisFor(alias t) = AliasSeq!();
+}
 
 version(embedded_httpd_processes)
 void serveEmbeddedHttpdProcesses(alias fun, CustomCgi = Cgi)(RequestServer* params) {
@@ -6852,9 +6835,6 @@ interface SessionObject {}
 
 private immutable void delegate(string[])[string] scheduledJobHandlers;
 private immutable void delegate(string[])[string] websocketServers;
-
-version(with_breaking_cgi_features)
-mixin(q{
 
 mixin template ImplementRpcClientInterface(T, string serverPath, string cmdArg) {
 	static import std.traits;
@@ -12248,8 +12228,6 @@ template dispatcher(definitions...) {
 		return false;
 	}
 }
-
-});
 
 private struct StackBuffer {
 	char[1024] initial = void;
