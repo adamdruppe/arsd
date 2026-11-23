@@ -6319,20 +6319,15 @@ version(Posix) {
 
 // template for laziness
 void startAddonServer()(string arg) {
-/+
-	std.process.thisExePath being re-execed perhaps
-+/
-	version(OSX) {
-		assert(0, "Not implemented");
-	} else version(iOS) {
-		assert(0, "Not implemented");
-	} else version(linux) {
+	import std.process;
+
+	version(Posix) {
 		import core.sys.posix.unistd;
 		pid_t pid;
 		const(char)*[16] args;
 		args[0] = "ARSD_CGI_ADDON_SERVER";
 		args[1] = arg.ptr;
-		posix_spawn(&pid, "/proc/self/exe",
+		posix_spawn(&pid, std.process.thisExePath,
 			null,
 			null,
 			args.ptr,
@@ -6385,6 +6380,10 @@ void runEventServer()() {
 
 void runTimerServer()() {
 	runAddonServer("/tmp/arsd_scheduled_job_server", new ScheduledJobServerImplementation());
+}
+
+void runSessionServer()() {
+	runAddonServer("/tmp/arsd_session_server", new BasicDataServerImplementation());
 }
 
 version(Posix) {
@@ -6471,9 +6470,6 @@ void closeLocalServerConnection(LocalServerConnectionHandle handle) {
 		CloseHandle(handle);
 }
 
-void runSessionServer()() {
-	runAddonServer("/tmp/arsd_session_server", new BasicDataServerImplementation());
-}
 version(with_addon_servers)
 // copied from the web and ported from C
 // see https://stackoverflow.com/questions/2358684/can-i-share-a-file-descriptor-to-another-process-on-linux-or-are-they-local-to-t
@@ -7607,12 +7603,12 @@ interface EventSourceServer {
 			Officially stabilised on November 23, 2023 (dub v11.4). It actually worked pretty well in its original design.
 	+/
 	public static void sendEvent(string url, string event, string data, int lifetime) {
+		EventSourceServerImplementation.SendableEvent sev;
+		sev.populate(url, event, data, lifetime);
+
 		auto s = openLocalServerConnection("/tmp/arsd_cgi_event_server", "--event-server");
 		scope(exit)
 			closeLocalServerConnection(s);
-
-		EventSourceServerImplementation.SendableEvent sev;
-		sev.populate(url, event, data, lifetime);
 
 		version(Posix) {
 			auto ret = send(s, &sev, sev.sizeof, 0);
