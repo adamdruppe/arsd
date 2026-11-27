@@ -6362,6 +6362,7 @@ version(Posix) {
 // template for laziness
 void startAddonServer()(string arg) {
 	import std.process;
+	import std.file;
 
 	version(Posix) {
 		import core.sys.posix.unistd;
@@ -6369,7 +6370,7 @@ void startAddonServer()(string arg) {
 		const(char)*[16] args;
 		args[0] = "ARSD_CGI_ADDON_SERVER";
 		args[1] = arg.ptr;
-		posix_spawn(&pid, std.process.thisExePath,
+		posix_spawn(&pid, std.file.thisExePath.toStringz,
 			null,
 			null,
 			args.ptr,
@@ -10210,14 +10211,18 @@ html", true, true);
 			e.applyToCgi(cgi);
 		} else {
 			cgi.setResponseStatus("500 Internal Server Error");
+
+			cgi.setResponseContentType("application/json");
+			import arsd.jsvar;
+			var v = var.emptyObject;
+			v.type = typeid(t).toString;
+			v.msg = t.msg;
+			debug
+				v.fullString = t.toString();
+			else
+				v.fullString = t.msg;
+			cgi.write(v.toJson(), true);
 		}
-		cgi.setResponseContentType("application/json");
-		import arsd.jsvar;
-		var v = var.emptyObject;
-		v.type = typeid(t).toString;
-		v.msg = t.msg;
-		v.fullString = t.toString();
-		cgi.write(v.toJson(), true);
 	}
 
 
@@ -10668,7 +10673,7 @@ html", true, true);
 class WebObject {
 	//protected Cgi cgi;
 
-	protected void initialize(Cgi cgi) {
+	deprecated("Move anything you used to do in here to a constructor instead. This method is no longer called and will be removed in a future version.") protected void initialize(Cgi cgi) {
 		//this.cgi = cgi;
 	}
 }
@@ -10914,9 +10919,6 @@ private auto serveApiInternal(T)(string urlPrefix) {
 	}
 
 	static bool internalHandlerWithObject(T, Presenter)(T obj, string remainingUrl, Cgi cgi, Presenter presenter) {
-
-		obj.initialize(cgi);
-
 		/+
 			Overload rules:
 				Any unique combination of HTTP verb and url path can be dispatched to function overloads
@@ -10937,10 +10939,24 @@ private auto serveApiInternal(T)(string urlPrefix) {
 		if(methodNameFromUrl is null)
 			methodNameFromUrl = "__null";
 
-		string hack = to!string(cgi.requestMethod) ~ " " ~ methodNameFromUrl;
+		Cgi.RequestMethod effectiveRequestMethod;
+		if(cgi.requestMethod == Cgi.RequestMethod.QUERY || cgi.requestMethod == Cgi.RequestMethod.HEAD)
+			effectiveRequestMethod = Cgi.RequestMethod.GET;
+		else
+			effectiveRequestMethod = cgi.requestMethod;
+
+		string hack = to!string(effectiveRequestMethod) ~ " " ~ methodNameFromUrl;
 
 		if(remainingUrl.length)
 			hack ~= "/";
+
+		if(cgi.requestMethod == Cgi.RequestMethod.OPTIONS) {
+			// FIXME: what do i do for OPTIONS? it should be able to 404 etc too
+			cgi.setResponseStatus("204 No Content");
+			// cgi.setResponseHeader(); // FIXME: allowed methods, headers, origin, etc off the metadata or something.
+			cgi.write("", true);
+			return true;
+		}
 
 		switch(hack) {
 			foreach(methodName; __traits(derivedMembers, T))
@@ -11213,6 +11229,12 @@ template urlNamesForMethod(alias method, string default_) {
 		foreach(attr; __traits(getAttributes, method)) {
 			static if(is(typeof(attr) == Cgi.RequestMethod)) {
 				verb = attr;
+				if(verb == Cgi.RequestMethod.HEAD)
+					assert(0, "Explicit HEAD handlers will never be called; it calls the GET handler instead and discards the returned body.");
+				if(verb == Cgi.RequestMethod.QUERY)
+					assert(0, "Explicit QUERY handlers will never be called; it calls the GET handler instead using the passed body variables.");
+				if(verb == Cgi.RequestMethod.OPTIONS)
+					assert(0, "Explicit OPTIONS handlers will never be called; it serves this implicitly through metadata, but it will call your object constructor still.");
 				if(foundVerb)
 					assert(0, "Multiple http verbs on one function is not currently supported");
 				foundVerb = true;
@@ -11242,8 +11264,20 @@ template urlNamesForMethod(alias method, string default_) {
 				if(hasAutomaticForm) {
 					ret ~= "GET " ~ def;
 					ret ~= "POST " ~ def;
+					// handled as special cases at the dispatch site
+					//ret ~= "QUERY " ~ def;
+					//ret ~= "HEAD " ~ def;
+					//ret ~= "OPTIONS " ~ def;
 				} else {
 					ret ~= to!string(verb) ~ " " ~ def;
+					// handled as special cases at the dispatch site
+					/+
+					if(verb == Cgi.RequestMethod.GET) {
+						ret ~= "QUERY " ~ def;
+						ret ~= "HEAD " ~ def;
+					}
+					ret ~= "OPTIONS " ~ def;
+					+/
 				}
 			}
 		} else static assert(0);
@@ -11613,7 +11647,6 @@ bool restObjectServeHandler(T, Presenter)(Cgi cgi, Presenter presenter, string u
 	// FIXME: support precondition failed, if-modified-since, expectation failed, etc.
 
 	auto obj = new T();
-	obj.initialize(cgi);
 	// FIXME: populate reflection info delegates
 
 
