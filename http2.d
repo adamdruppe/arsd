@@ -1,6 +1,7 @@
 // Copyright 2013-2022, Adam D. Ruppe.
 
 // FIXME: websocket proxy support
+// FIXME: permessage-deflate https://datatracker.ietf.org/doc/html/rfc7692 for websocket
 // FIXME: ipv6 support
 
 // FIXME: headers are supposed to be case insensitive. ugh.
@@ -4807,6 +4808,7 @@ class WebSocket : arsd.core.WebSocketBase {
 		socket.associatedWebsocket = this;
 		cookies = config.cookies;
 		this.isClient = true;
+		connectPrivate();
 	}
 
 	private void isNowReadable() {
@@ -4818,7 +4820,6 @@ class WebSocket : arsd.core.WebSocketBase {
 	}
 
 	private void handleSocketStateChange(bool isReadable, bool isWritable) {
-		//import arsd.core; writeln("handleSocketStateChange ", cast(void*) this);
 		if(this.readyState == CONNECTING) {
 			workOnConnect(isReadable, isWritable);
 		} else {
@@ -5290,6 +5291,7 @@ class WebSocket : arsd.core.WebSocketBase {
 	// returns true if still active
 	private static bool readyToRead(WebSocket sock) {
 		sock.resetTimeoutFromInactivity();
+		//import arsd.core; writeln("readyToRead");
 		if(!sock.lowLevelReceive()) {
 			sock.readyState_ = CLOSED;
 
@@ -5303,6 +5305,8 @@ class WebSocket : arsd.core.WebSocketBase {
 			return false;
 		}
 		while(sock.processOnce().populated) { }
+
+		sock.waitForRead(); // doesn't actually wait fyi but registers
 
 		return true;
 	}
@@ -5370,10 +5374,11 @@ class WebSocket : arsd.core.WebSocketBase {
 			s.activeSocketArrayIndex = activeSockets.length;
 			activeSockets ~= s;
 			s.registered = true;
-			//version(Posix) s.socket.eventToken.subscribeToEvents(true, false, false, () { s.readyToRead(s); });
 		}
 		void unregisterActiveSocket(WebSocket s) {
 			s.cancelTimers();
+			if(!s.registered)
+				return;
 			auto i = s.activeSocketArrayIndex;
 			assert(activeSockets[i] is s);
 
@@ -5720,6 +5725,7 @@ class ClientApiObject {
 		protected string apiUrl;
 	}
 
+	// FIXME: what if we need the whole http response? making sure the thing is public might help
 	public struct FutureHttpResponse(T) {
 		HttpRequest request;
 
