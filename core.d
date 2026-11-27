@@ -291,6 +291,8 @@ version(Posix) {
 	}
 }
 
+package(arsd) __gshared bool arsdCoreSignalHandlersInstalled;
+
 // FIXME: the exceptions should actually give some explanatory text too (at least sometimes)
 
 /+
@@ -8504,17 +8506,30 @@ version(HasThread) class SchedulableTask : Fiber {
 
 	private void delegate() onPostYield;
 
-	private void delegate() sigintHandler;
-	private bool callSigintHandler() {
-		if(sigintHandler is null)
+	private void delegate() sigIntHandler;
+	private bool callSigIntHandler() {
+		if(sigIntHandler is null)
 			return false;
 		// sigintHandlerInsideEventLoop();
-		if(sigintHandler)
-			runWhenNextYieldReturns ~= sigintHandler;
+		if(sigIntHandler)
+			runWhenNextYieldReturns ~= sigIntHandler;
 
 		scheduleOnThisThread();
 		return true;
 	}
+
+	private void delegate() sigHupHandler;
+	private bool callSigHupHandler() {
+		if(sigHupHandler is null)
+			return false;
+		// sigintHandlerInsideEventLoop();
+		if(sigHupHandler)
+			runWhenNextYieldReturns ~= sigHupHandler;
+
+		scheduleOnThisThread();
+		return true;
+	}
+
 
 	private void delegate()[] runWhenNextYieldReturns;
 
@@ -8742,8 +8757,15 @@ version(HasThread) struct SchedulableTaskController {
 		Pass `null` to restore default handling. Returns the old handler.
 	+/
 	void delegate() setSigIntHandler(void delegate() dg, string file = __FILE__, size_t line = __LINE__) {
-		auto old = this.fiber.sigintHandler;
-		this.fiber.sigintHandler = dg;
+		auto old = this.fiber.sigIntHandler;
+		this.fiber.sigIntHandler = dg;
+		return old;
+	}
+
+	/// ditto
+	void delegate() setSigHupHandler(void delegate() dg, string file = __FILE__, size_t line = __LINE__) {
+		auto old = this.fiber.sigHupHandler;
+		this.fiber.sigHupHandler = dg;
 		return old;
 	}
 
@@ -9778,7 +9800,8 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 		}
 
 		void sigHupHappened() {
-			ExitProcess(4);
+			if(!forwardSigHupToTasks())
+				ExitProcess(4);
 		}
 
 		void initialize_Platform() {
@@ -9794,11 +9817,13 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 
 			if(eventLoopType == EventLoopType.Ui) {
 				SetConsoleCtrlHandler(&ctrlCHandler, true);
+				arsdCoreSignalHandlersInstalled = true;
 			}
 		}
 
 		void teardown_Platform() {
 			SetConsoleCtrlHandler(&ctrlCHandler, false);
+			arsdCoreSignalHandlersInstalled = false;
 			Win32Enforce!CloseHandle(threadHandle);
 		}
 
@@ -10131,9 +10156,12 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 		private __gshared uint sigChildHappened = 0;
 		private __gshared uint sigIntHappened = 0;
 		private __gshared uint sigTermHappened = 0;
+		private __gshared uint sigHupHappened = 0;
 
 		/++
 			Informs the arsd.core system that the given signal happened. You can call this from inside a signal handler.
+
+			I try to block signals in all but the ui thread, to ensure it is always delivered there, but it doesn't really matter because all this does is set some global flags then write a wake-up event to the global descriptor, which is only actually read by the ui thread anyway.
 		+/
 		public static void markSignalOccurred(int sigNumber) nothrow {
 			import core.sys.posix.unistd;
@@ -10144,6 +10172,8 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 				volatileStore(&sigIntHappened, 1);
 			if(sigNumber == SIGTERM)
 				volatileStore(&sigTermHappened, 1);
+			if(sigNumber == SIGHUP)
+				volatileStore(&sigHupHappened, 1);
 
 			if(signalEventFd != -1) {
 				ulong writeValue = 1;
@@ -10153,7 +10183,7 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 
 		import core.sys.posix.signal;
 
-		private static immutable int[] speciallyHandledSignals = [SIGCHLD, SIGINT, SIGTERM];
+		private static immutable int[] speciallyHandledSignals = [SIGCHLD, SIGINT, SIGTERM, SIGHUP];
 		private __gshared sigaction_t[speciallyHandledSignals.length] oldSignalHandlers;
 		private __gshared sigaction_t oldSigPipe; // SIGPIPE gets special treatment because we outright ignore it, we handle errors on write(2) instead
 
@@ -10178,12 +10208,14 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 
 			n.sa_handler = SIG_IGN;
 			sigaction(SIGPIPE, &n, &oldSigPipe);
+			arsdCoreSignalHandlersInstalled = true;
 		}
 
 		private static void restoreSignalHandlers() {
 			foreach(idx, signum; speciallyHandledSignals)
 				sigaction(signum, &oldSignalHandlers[idx], null);
 			sigaction(SIGPIPE, &oldSigPipe, null);
+			arsdCoreSignalHandlersInstalled = false;
 		}
 
 		/+
@@ -10219,16 +10251,16 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 				SIGINT - user requested interruption (ctrl+c), not necessarily termination, but if they hit it a bunch of times they prolly want it dead
 				SIGTERM - default `kill` command signal, program should clean up and terminate.
 				SIGHUP - user closed the window holding the program (nowadays), we should cleanup and terminate unless the program is designed to handle backgrounding. daemons traditionally use sighup as "reload config".
-				SIGQUIT - "quit from keyboard" (ctrl+\), default is to dump core and terminate
+				SIGQUIT - "quit from keyboard" (ctrl+\), default is to dump core and terminate. I'm leaving this one alone/
 
 			Terminal control signals
 				SIGWINCH - resized terminal window
-				SIGTTIN - input for background process, default to stop
-				SIGTTOU - output for background process, default to stop
+				SIGCONT - user continuing stopped process from the shell
 				SIGTSTP - user hit ctrl+z, wanting to stop us
-				SIGCONT - user continuting stopped process from the shell
+				SIGTTIN - input for background process, default to stop (this means you tried to read from the controlling tty when in the background)
+				SIGTTOU - output for background process, default to stop (this means you tried to write to the controlling tty when in the background, and the shell didn't allow it; shells often override this before execing you)
 
-			Other notable ones
+			Other notable ones but we won't try to touch them
 				SIGKILL - forced kill, we can't catch it.
 				SIGSTOP - stop the program, we can't catch it, but SIGCONT is sent after to continue and we can handle there
 
@@ -10290,14 +10322,20 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 						el.printEventLoopDebugReport();
 				}
 
-				// FIXME: forward to the task runners too?
 				if(el is null || !el.forwardSigIntToTasks()) {
 					// if nobody handled it, we want to start the cancellation process
-					exitApplication();
+					exitApplication(-SIGINT);
+				}
+			}
+			if(cas(&sigHupHappened, 1, 0)) {
+				auto el = getThisThreadEventLoopImplementation();
+				if(el is null || !el.forwardSigHupToTasks()) {
+					// if nobody handled it, we want to start the cancellation process
+					exitApplication(-SIGHUP, 10.seconds);
 				}
 			}
 			if(cas(&sigTermHappened, 1, 0)) {
-				exitApplication();
+				exitApplication(-SIGTERM);
 			}
 
 		}
@@ -10307,7 +10345,21 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 		bool wasHandledAtAll;
 		auto task = this.taskRoot;
 		while(task) {
-			if(task.callSigintHandler()) {
+			if(task.callSigIntHandler()) {
+				wasHandledAtAll = true;
+			}
+
+			task = task.next;
+		}
+
+		return wasHandledAtAll;
+	}
+
+	bool forwardSigHupToTasks() {
+		bool wasHandledAtAll;
+		auto task = this.taskRoot;
+		while(task) {
+			if(task.callSigHupHandler()) {
 				wasHandledAtAll = true;
 			}
 
