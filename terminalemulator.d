@@ -39,6 +39,10 @@ module arsd.terminalemulator;
 
 +/
 
+version(Windows) {
+	version(use_libssh2) {} else version = winpty;
+}
+
 import arsd.color;
 import std.algorithm : max;
 
@@ -359,6 +363,14 @@ class TerminalEmulator {
 				b = 64 | 0;
 			else if(button == MouseButton.wheelDown)
 				b = 64 | 1;
+			else if(button == MouseButton.wheelLeft)
+				b = 64 | 2;
+			else if(button == MouseButton.wheelRight)
+				b = 64 | 3;
+			else if(button == MouseButton.back)
+				b = 128 | 0;
+			else if(button == MouseButton.forward)
+				b = 256 | 0;
 			else
 				b = 3; // none pressed or button released
 
@@ -378,7 +390,7 @@ class TerminalEmulator {
 
 		if(type == MouseEventType.buttonReleased) {
 			// X sends press and release on wheel events, but we certainly don't care about those
-			if(button == MouseButton.wheelUp || button == MouseButton.wheelDown)
+			if(button == MouseButton.wheelUp || button == MouseButton.wheelDown || button == MouseButton.wheelLeft || button == MouseButton.wheelRight)
 				return false;
 
 			if(dragging) {
@@ -489,7 +501,7 @@ class TerminalEmulator {
 			static SysTime lastClickTime;
 			static int consecutiveClicks = 1;
 
-			if(button != MouseButton.wheelUp && button != MouseButton.wheelDown) {
+			if(button != MouseButton.wheelUp && button != MouseButton.wheelDown && button != MouseButton.wheelLeft && button != MouseButton.wheelRight) {
 				if(Clock.currTime() - lastClickTime < dur!"msecs"(350))
 					consecutiveClicks++;
 				else
@@ -503,7 +515,7 @@ class TerminalEmulator {
 				if(selectiveMouseTracking && termY != 0 && termY != cursorY) {
 					if(button == MouseButton.left || button == MouseButton.right)
 						goto do_default_behavior;
-					if((!alternateScreenActive || scrollingBack) && (button == MouseButton.wheelUp || button.MouseButton.wheelDown))
+					if((!alternateScreenActive || scrollingBack) && (button & (MouseButton.wheelUp | MouseButton.wheelDown | MouseButton.wheelLeft | MouseButton.wheelRight)))
 						goto do_default_behavior;
 				}
 				// top line only gets special cased on full screen apps
@@ -527,6 +539,14 @@ class TerminalEmulator {
 				}
 				if(button == MouseButton.wheelDown) {
 					scrollback(alt ? 0 : -(ctrl ? 10 : 1), alt ? (ctrl ? 10 : 1) : 0);
+					return true;
+				}
+				if(button == MouseButton.wheelLeft) {
+					scrollback(alt ? (ctrl ? 10 : 1) : 0, alt ? 0 : -(ctrl ? 10 : 1));
+					return true;
+				}
+				if(button == MouseButton.wheelRight) {
+					scrollback(alt ? -(ctrl ? 10 : 1) : 0, alt ? 0 : (ctrl ? 10 : 1));
 					return true;
 				}
 
@@ -3529,6 +3549,10 @@ enum MouseButton : int {
 	middle = 4,
 	wheelUp = 8,
 	wheelDown = 16,
+	wheelLeft = 32,
+	wheelRight = 64,
+	back = 128,
+	forward = 256,
 }
 
 
@@ -3857,7 +3881,9 @@ version(Windows) {
 		char[256] cmdLine;
 		cmdLine[0 .. commandLine.length] = commandLine[];
 		cmdLine[commandLine.length] = 0;
+
 		import std.string;
+
 		if(CreateProcessA(program is null ? null : toStringz(program), cmdLine.ptr, null, null, true, EXTENDED_STARTUPINFO_PRESENT /*0x08000000 /* CREATE_NO_WINDOW */, null /* environment */, null, cast(STARTUPINFOA*) &siex, &pi) == 0)
 			throw new Exception("CreateProcess " ~ to!string(GetLastError()));
 
@@ -4486,8 +4512,8 @@ mixin template SdpyImageSupport() {
 		}
 
 		BinaryDataTerminalRepresentation bi;
-		bi.width = mi.width / fontWidth + ((mi.width%fontWidth) ? 1 : 0);
-		bi.height = mi.height / fontHeight + ((mi.height%fontHeight) ? 1 : 0);
+		bi.width = castFnumToCnum(mi.width / fontWidth + ((mi.width%fontWidth) ? 1 : 0));
+		bi.height = castFnumToCnum(mi.height / fontHeight + ((mi.height%fontHeight) ? 1 : 0));
 
 		bi.representation.length = bi.width * bi.height;
 
@@ -4563,8 +4589,8 @@ mixin template SdpyDraw() {
 	mixin SdpyImageSupport;
 
 	OperatingSystemFont font;
-	int fontWidth;
-	int fontHeight;
+	MeasurableFont.fnum fontWidth;
+	MeasurableFont.fnum fontHeight;
 
 	enum paddingLeft = 2;
 	enum paddingTop = 1;
@@ -4594,8 +4620,8 @@ mixin template SdpyDraw() {
 			fontWidth = size / 2;
 			fontHeight = size;
 		} else {
-			fontWidth = cast(int) font.averageWidth;
-			fontHeight = cast(int) font.height;
+			fontWidth = font.averageWidth;
+			fontHeight = font.height;
 			// import std.stdio; writeln(fontWidth, " x ", fontHeight);
 		}
 	}
@@ -4619,8 +4645,8 @@ mixin template SdpyDraw() {
 		}
 
 
-		int posx = paddingLeft;
-		int posy = paddingTop;
+		MeasurableFont.fnum posx = paddingLeft;
+		MeasurableFont.fnum posy = paddingTop;
 
 
 		char[512] bufferText;
@@ -4641,7 +4667,7 @@ mixin template SdpyDraw() {
 			painter.fillColor = bufferReverse ? bufferForeground : bufferBackground;
 			painter.outlineColor = bufferReverse ? bufferForeground : bufferBackground;
 
-			painter.drawRectangle(Point(bufferX, bufferY), posx - bufferX, fontHeight);
+			painter.drawRectangle(Point(bufferX, bufferY), castFnumToCnum(posx - bufferX), fontHeight.castFnumToCnum);
 			painter.fillColor = Color.transparent;
 			// Hack for contrast!
 			if(bufferBackground == Color.black && !bufferReverse) {
@@ -4746,12 +4772,12 @@ mixin template SdpyDraw() {
 
 			if(!cell.hasNonCharacterData) {
 
-				invalidated.left = posx < invalidated.left ? posx : invalidated.left;
-				invalidated.top = posy < invalidated.top ? posy : invalidated.top;
-				int xmax = posx + fontWidth;
-				int ymax = posy + fontHeight;
-				invalidated.right = xmax > invalidated.right ? xmax : invalidated.right;
-				invalidated.bottom = ymax > invalidated.bottom ? ymax : invalidated.bottom;
+				invalidated.left = posx.castFnumToCnum < invalidated.left ? posx.castFnumToCnum : invalidated.left;
+				invalidated.top = posy.castFnumToCnum < invalidated.top ? posy.castFnumToCnum : invalidated.top;
+				MeasurableFont.fnum xmax = posx + fontWidth;
+				MeasurableFont.fnum ymax = posy + fontHeight;
+				invalidated.right = xmax.castFnumToCnum > invalidated.right ? xmax.castFnumToCnum : invalidated.right;
+				invalidated.bottom = ymax.castFnumToCnum > invalidated.bottom ? ymax.castFnumToCnum : invalidated.bottom;
 
 				// FIXME: this could be more efficient, simpledisplay could get better graphics context handling
 				{
@@ -4799,8 +4825,8 @@ mixin template SdpyDraw() {
 							bufferTextLength += stride;
 
 							if(bufferX == -1) {
-								bufferX = posx;
-								bufferY = posy;
+								bufferX = castFnumToCnum(posx);
+								bufferY = castFnumToCnum(posy);
 							}
 							hasBufferedInfo = true;
 						} catch(Exception e) {
@@ -4813,8 +4839,8 @@ mixin template SdpyDraw() {
 						flushBuffer();
 						painter.outlineColor = defaultBackground;
 						painter.fillColor = defaultBackground;
-						painter.drawRectangle(Point(posx, posy), fontWidth, fontHeight);
-						painter.drawImage(Point(posx, posy), ncdi.data, Point(ncdi.imageOffsetX, ncdi.imageOffsetY), fontWidth, fontHeight);
+						painter.drawRectangle(Point(posx.castFnumToCnum, posy.castFnumToCnum), fontWidth.castFnumToCnum, fontHeight.castFnumToCnum);
+						painter.drawImage(Point(posx.castFnumToCnum, posy.castFnumToCnum), ncdi.data, Point(ncdi.imageOffsetX, ncdi.imageOffsetY), fontWidth.castFnumToCnum, fontHeight.castFnumToCnum);
 					}
 					version(TerminalDirectToEmulator)
 					if(auto wdi = cast(NonCharacterData_Widget) cell.nonCharacterData) {
@@ -4839,7 +4865,7 @@ mixin template SdpyDraw() {
 					posx += fontWidth;
 					flushBuffer();
 					posx -= fontWidth;
-					painter.drawLine(Point(posx, posy + fontHeight - 1), Point(posx + fontWidth, posy + fontHeight - 1));
+					painter.drawLine(Point(castFnumToCnum(posx), castFnumToCnum(posy + fontHeight - 1)), Point(castFnumToCnum(posx + fontWidth), castFnumToCnum(posy + fontHeight - 1)));
 				}
 			skipDrawing:
 
@@ -4863,23 +4889,23 @@ mixin template SdpyDraw() {
 			posx = cursorPosition.x * fontWidth + paddingLeft;
 			posy = cursorPosition.y * fontHeight + paddingTop;
 
-			int cursorWidth = fontWidth;
-			int cursorHeight = fontHeight;
+			int cursorWidth = castFnumToCnum(fontWidth);
+			int cursorHeight = castFnumToCnum(fontHeight);
 
 			final switch(cursorStyle) {
 				case CursorStyle.block:
-					painter.drawRectangle(Point(posx, posy), cursorWidth, cursorHeight);
+					painter.drawRectangle(Point(posx.castFnumToCnum, posy.castFnumToCnum), cursorWidth, cursorHeight);
 				break;
 				case CursorStyle.underline:
-					painter.drawRectangle(Point(posx, posy + cursorHeight - 2), cursorWidth, 2);
+					painter.drawRectangle(Point(posx.castFnumToCnum, castFnumToCnum(posy + cursorHeight - 2)), cursorWidth, 2);
 				break;
 				case CursorStyle.bar:
-					painter.drawRectangle(Point(posx, posy), 2, cursorHeight);
+					painter.drawRectangle(Point(posx.castFnumToCnum, posy.castFnumToCnum), 2, cursorHeight);
 				break;
 			}
 			painter.rasterOp = RasterOp.normal;
 
-			painter.notifyCursorPosition(posx, posy, cursorWidth, cursorHeight);
+			painter.notifyCursorPosition(posx.castFnumToCnum, posy.castFnumToCnum, cursorWidth, cursorHeight);
 
 			// since the cursor draws over the cell, we need to make sure it is redrawn each time too
 			auto buffer = alternateScreenActive ? (&alternateScreen) : (&normalScreen);
@@ -4889,10 +4915,10 @@ mixin template SdpyDraw() {
 
 			extendInvalidatedRange(cursorX, cursorY, cursorX + 1, cursorY);
 
-			invalidated.left = posx < invalidated.left ? posx : invalidated.left;
-			invalidated.top = posy < invalidated.top ? posy : invalidated.top;
-			int xmax = posx + fontWidth;
-			int ymax = xmax + fontHeight;
+			invalidated.left = posx.castFnumToCnum < invalidated.left ? posx.castFnumToCnum : invalidated.left;
+			invalidated.top = posy.castFnumToCnum < invalidated.top ? posy.castFnumToCnum : invalidated.top;
+			int xmax = castFnumToCnum(posx + fontWidth);
+			int ymax = castFnumToCnum(xmax + fontHeight);
 			invalidated.right = xmax > invalidated.right ? xmax : invalidated.right;
 			invalidated.bottom = ymax > invalidated.bottom ? ymax : invalidated.bottom;
 		}
