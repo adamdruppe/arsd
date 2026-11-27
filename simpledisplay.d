@@ -4025,7 +4025,6 @@ private:
 
 	// for all windows in nativeMapping
 	package static bool processAllCustomEvents () @system {
-
 		bool didAnything;
 
 		// the cleanupQueue.process call used to be here, but now arsd.core does that as part of its ui loop run
@@ -19134,9 +19133,7 @@ struct Visual
 		override void applicationDidFinishLaunching(NSNotification notification) @selector("applicationDidFinishLaunching:") {
 			NSApplication.shared_.activateIgnoringOtherApps(false);
 
-			sdpyPrintDebugString("before");
 			NSApp.stop(cast(void*) NSApp); // stop NSApp.run and let arsd.core event loop take over...
-			sdpyPrintDebugString("after");
 		}
 		override bool applicationShouldTerminateAfterLastWindowClosed(NSNotification notification) @selector("applicationShouldTerminateAfterLastWindowClosed:") {
 			return true;
@@ -19298,10 +19295,15 @@ struct Visual
 
 		override void keyDown(NSEvent event) @selector("keyDown:") {
 			// the event may have multiple characters, and we send them all at once.
-			if (simpleWindow.handleCharEvent) {
+			if (simpleWindow.handleCharEvent && event.characters) {
 				auto chars = DeifiedNSString(event.characters);
-				foreach (dchar dc; chars.str)
+				foreach (dchar dc; chars.str) {
+					if(dc >= 0xF700 && dc <= 0xF8FF)
+						continue; // Apple's special key code area for arrows, etc
+					if(dc == 127)
+						dc = '\b';
 					simpleWindow.handleCharEvent(dc);
+				}
 			}
 
 			keyHelper(event, true);
@@ -19442,6 +19444,13 @@ private:
 		void CGContextSelectFont(CGContextRef c, const(char)* name, double size, ulong textEncoding);
 		CGAffineTransform CGContextGetTextMatrix(CGContextRef c);
 		void CGContextSetTextMatrix(CGContextRef c, CGAffineTransform t);
+
+		void CGContextSetBlendMode(CGContextRef context, kCGBlendMode bm);
+
+		enum kCGBlendMode : int {
+			Normal = 0,
+			Difference = 10,
+		}
 
 		void CGImageRelease(CGImageRef image);
 	}
@@ -19588,6 +19597,14 @@ version(OSXCocoa) {
 
 		// NotYetImplementedException
 		void rasterOp(RasterOp op) {
+			final switch(op) {
+				case RasterOp.normal:
+					CGContextSetBlendMode(context, kCGBlendMode.Normal);
+				break;
+				case RasterOp.xor:
+					CGContextSetBlendMode(context, kCGBlendMode.Difference);
+				break;
+			}
 		}
 		void setClipRectangle(int, int, int, int) {
 		}
