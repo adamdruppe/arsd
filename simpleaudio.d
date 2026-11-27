@@ -2006,11 +2006,23 @@ final class AudioPcmOutThreadImplementation : Thread {
 			// so gonna block a couple of them
 			import core.sys.posix.signal;
 			sigset_t sigset;
+
+			/+
 			auto err = sigemptyset(&sigset);
 			assert(!err);
 
 			err = sigaddset(&sigset, SIGINT); assert(!err);
 			err = sigaddset(&sigset, SIGCHLD); assert(!err);
+			+/
+
+			// block all signals except for the GC signals, which are private to druntime but we can hack around that
+			auto err = sigfillset(&sigset);
+			assert(!err);
+			import core.thread.osthread;
+			err = sigdelset(&sigset, __traits(getMember, core.thread.osthread, "suspendSignalNumber"));
+			assert(!err);
+			err = sigdelset(&sigset, __traits(getMember, core.thread.osthread, "resumeSignalNumber"));
+			assert(!err);
 
 			err = pthread_sigmask(SIG_BLOCK, &sigset, null);
 			assert(!err);
