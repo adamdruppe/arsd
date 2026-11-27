@@ -2167,6 +2167,15 @@ class CoreutilFallbackExecutor : Shell.CommandExecutor {
 		int ls(bool a, bool color, string[] args) {
 			bool isPiped = false;
 			string[] names;
+			void writeNames() {
+				if(isPiped)
+					foreach(name; names)
+						writeln(name);
+				else
+					writeInColumns(names);
+
+				names = null;
+			}
 			void handler(string name, bool isDirectory) {
 				if(!a && name.length && name[0] == '.')
 					return;
@@ -2179,20 +2188,23 @@ class CoreutilFallbackExecutor : Shell.CommandExecutor {
 				if(args.length > 1)
 					writeln("\n" ~ arg ~ ":\n");
 
-				if(isPiped)
-					foreach(name; names)
-						writeln(name);
-				else
-					writeInColumns(names);
-
-				names = null;
+				writeNames();
 			}
 
-			if(args.length)
-				foreach(arg; args)
-					doit(arg);
-			else
+			if(args.length) {
+				foreach(arg; args) {
+					if(getFileType(arg) == FileType.dir)
+						doit(arg);
+				}
+				foreach(arg; args) {
+					if(getFileType(arg) != FileType.dir)
+						names ~= arg;
+				}
+				if(names.length)
+					writeNames();
+			} else {
 				doit(".");
+			}
 
 			return 0;
 		}
@@ -2221,8 +2233,17 @@ class CoreutilFallbackExecutor : Shell.CommandExecutor {
 			if(files.length < 2)
 				throw new Exception("need files");
 
-			OsCharzBuffer dst = files[$-1];
 			foreach(file; files[0 .. $-1]) {
+
+				auto dstString = files[$ - 1];
+				if(getFileType(dstString) == FileType.dir) {
+					if(dstString[$-1] != '/' && dstString[$-1] != '\\')
+						dstString ~= "/";
+					dstString ~= FilePath(file).filename;
+				}
+
+				OsCharzBuffer dst = dstString;
+
 				version(Windows) {
 					WCharzBuffer bfr = file;
 					if(!MoveFileW(bfr.ptr, dst.ptr))
@@ -2485,6 +2506,8 @@ auto constructLineGetter(Terminal)(Terminal* terminal, string historyFileName, S
 
 /++
 	Sets up signal handling and progress groups to become an interactive shell.
+
+	This changes signal handlers
 +/
 void enableInteractiveShell() {
 	version(Posix) {
@@ -2493,26 +2516,25 @@ void enableInteractiveShell() {
 		import core.sys.posix.signal;
 		/* Loop until we are in the foreground.  */
 		int shell_pgid;
-		while (tcgetpgrp (0) != (shell_pgid = getpgrp ()))
-			kill (- shell_pgid, SIGTTIN);
+		while(tcgetpgrp (0) != (shell_pgid = getpgrp()))
+			kill(-shell_pgid, SIGTTIN);
 
 		/* Ignore interactive and job-control signals.  */
-		signal (SIGINT, SIG_IGN); // ctrl+c
-		signal (SIGQUIT, SIG_IGN); // ctrl+\
-		signal (SIGTSTP, SIG_IGN); // ctrl+z. should stop the foreground process. send CONT to continue it. shell can do waitpid on it to get flags if it is suspended.
-		signal (SIGTTIN, SIG_IGN);
-		signal (SIGTTOU, SIG_IGN);
-		signal (SIGCHLD, SIG_IGN); // arsd.core takes care of this
+		signal(SIGINT, SIG_IGN); // ctrl+c
+		signal(SIGQUIT, SIG_IGN); // ctrl+\
+		signal(SIGTSTP, SIG_IGN); // ctrl+z. should stop the foreground process. send CONT to continue it. shell can do waitpid on it to get flags if it is suspended.
+		signal(SIGTTIN, SIG_IGN);
+		signal(SIGTTOU, SIG_IGN);
+		//signal(SIGCHLD, SIG_IGN); // arsd.core takes care of this
 
 		/* Put ourselves in our own process group.  */
-		shell_pgid = getpid ();
-		if (setpgid (shell_pgid, shell_pgid) < 0)
-		{
-			throw new Exception ("Couldn't put the shell in its own process group");
+		shell_pgid = getpid();
+		if(setpgid(shell_pgid, shell_pgid) < 0) {
+			throw new Exception("Couldn't put the shell in its own process group");
 		}
 
 		/* Grab control of the terminal.  */
-		tcsetpgrp (0, shell_pgid);
+		tcsetpgrp(0, shell_pgid);
 
 		/* Save default terminal attributes for shell.  */
 		//tcgetattr (0, &shell_tmodes);
