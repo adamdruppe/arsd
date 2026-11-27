@@ -1528,6 +1528,7 @@ struct Terminal {
 
 		if(auto task = arsd.core.inSchedulableTask()) {
 			oldSigIntHandler = task.setSigIntHandler(&taskSigIntHandler);
+			oldSigHupHandler = task.setSigHupHandler(&taskSigHupHandler);
 		}
 	}
 
@@ -1550,6 +1551,7 @@ struct Terminal {
 
 		if(auto task = arsd.core.inSchedulableTask()) {
 			oldSigIntHandler = task.setSigIntHandler(&taskSigIntHandler);
+			oldSigHupHandler = task.setSigHupHandler(&taskSigHupHandler);
 		}
 	}
 
@@ -1737,15 +1739,20 @@ http://msdn.microsoft.com/en-us/library/windows/desktop/ms683193%28v=vs.85%29.as
 
 		if(auto task = arsd.core.inSchedulableTask()) {
 			task.setSigIntHandler(oldSigIntHandler);
+			task.setSigHupHandler(oldSigHupHandler);
 		}
 	}
 
 	private void delegate() oldSigIntHandler;
+	private void delegate() oldSigHupHandler;
 	private void taskSigIntHandler() {
 		// if we're in the arsd.core task, it might be yielded by outside things like
 		// sleeps or net requests, but since the terminal is still in scope, we can reasonably
 		// throw the exception to cancel that too.
 		throw new UserInterruptionException();
+	}
+	private void taskSigHupHandler() {
+		throw new HangupException();
 	}
 
 	// lazily initialized and preserved between calls to getline for a bit of efficiency (only a bit)
@@ -3288,7 +3295,7 @@ struct RealTimeConsoleInput {
 
 		if(auto controller = arsd.core.inSchedulableTask()) {
 			oldSigIntHandler = controller.setSigIntHandler(&taskSigIntHandler);
-			// FIXME: hup too
+			oldSigHupHandler = controller.setSigHupHandler(&taskSigHupHandler);
 		} else {
 			// if not in the arsd.core task, will install globally
 			{
@@ -3316,6 +3323,10 @@ struct RealTimeConsoleInput {
 		interrupted = true;
 		if(sigIntExtension)
 			sigIntExtension();
+	}
+
+	private void taskSigHupHandler() {
+		hangedUp = true;
 	}
 
 	void fdReadyReader() {
@@ -3375,6 +3386,7 @@ struct RealTimeConsoleInput {
 	bool _initialized = false;
 
 	void delegate() oldSigIntHandler;
+	void delegate() oldSigHupHandler;
 
 	~this() {
 		if(!_initialized)
@@ -3404,10 +3416,11 @@ struct RealTimeConsoleInput {
 			}
 			if(auto controller = arsd.core.inSchedulableTask) {
 				controller.setSigIntHandler(oldSigIntHandler);
+				controller.setSigHupHandler(oldSigHupHandler);
 			} else {
 				sigaction(SIGINT, &oldSigIntr, null);
+				sigaction(SIGHUP, &oldHupIntr, null);
 			}
-			sigaction(SIGHUP, &oldHupIntr, null);
 			sigaction(SIGCONT, &oldContIntr, null);
 		}
 
@@ -4273,8 +4286,8 @@ struct RealTimeConsoleInput {
 						m.buttons = 0; // we don't actually know :(
 					else
 						m.buttons = 1 << (buttonNumber - 1); // I prefer flags so that's how we do it
-					m.x = x;
-					m.y = y;
+					m.x = x - 1;
+					m.y = y - 1;
 					m.modifierState = modifiers;
 
 					return [InputEvent(m, terminal)];
