@@ -3770,11 +3770,9 @@ struct RequestServer {
 			serveEmbeddedHttpdProcesses!(fun, CustomCgi)(this);
 		} else
 		version(embedded_httpd_threads) {
-			initBeforeListen();
 			serveEmbeddedHttp!(fun, CustomCgi, maxContentLength)();
 		} else
 		version(scgi) {
-			initBeforeListen();
 			serveScgi!(fun, CustomCgi, maxContentLength)();
 		} else
 		version(fastcgi) {
@@ -3845,11 +3843,37 @@ struct RequestServer {
 	public bool async = false;
 
 	/++
+		Returns an array of all local addresses on which this request server is actually listening.
+
+		Since it doesn't have a local address until you start serving, you will need to set [async] to `true`, call one of the `serve*` functions, then you can immediately check this `listeningAddresses` method.
+
+		Returns: The returned type has two members, `protocol`, which tells what it is listening to, and `address` which is the Phobos class representing the local address. You can cast it to [UnixAddress], [InternetAddress], or [Internet6Address] and check methods there, or just print it and its `toString` will give something reasonably human-readable.
+
+		History:
+			Added November 26, 2026
+	+/
+	ListeningAddress[] listeningAddresses() {
+		ListeningAddress[] ret;
+		foreach(lcm; lcms)
+		foreach(listener; lcm.listeners)
+			ret ~= ListeningAddress(lcm.protocol, listener.localAddress);
+		return ret;
+	}
+
+	/// Returned from [listeningAddresses]
+	static struct ListeningAddress {
+		string protocol;
+		Address address;
+	}
+
+	/++
 		Runs the embedded HTTP thread server specifically, regardless of which build configuration you have.
 
 		If you want the forking worker process server, you do need to compile with the embedded_httpd_processes config though.
 	+/
 	void serveEmbeddedHttp(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxContentLength)(ThisFor!fun _this) {
+		initBeforeListen();
+
 		stopRequested = false;
 		static if(__traits(isStaticFunction, fun))
 			alias funToUse = fun;
@@ -3863,6 +3887,7 @@ struct RequestServer {
 			new ListeningConnectionManager(&this, listeningHost, listeningPort, &doThreadHttpConnection!(CustomCgi, funToUse)) :
 			new ListeningConnectionManager(&this, this.listenSpec, &doThreadHttpConnection!(CustomCgi, funToUse));
 		dropPrivileges();
+		manager.protocol = "http";
 		manager.startAccepting();
 		if(!async)
 			manager.runLoop();
@@ -3872,11 +3897,13 @@ struct RequestServer {
 		Runs the embedded SCGI server specifically, regardless of which build configuration you have.
 	+/
 	void serveScgi(alias fun, CustomCgi = Cgi, long maxContentLength = defaultMaxContentLength)() {
+		initBeforeListen();
 		stopRequested = false;
 		auto manager = this.listenSpec is null ?
 			new ListeningConnectionManager(&this, listeningHost, listeningPort, &doThreadScgiConnection!(CustomCgi, fun, maxContentLength)) :
 			new ListeningConnectionManager(&this, this.listenSpec, &doThreadScgiConnection!(CustomCgi, fun, maxContentLength));
 		dropPrivileges();
+		manager.protocol = "scgi";
 		manager.startAccepting();
 		if(!async)
 			manager.runLoop();
@@ -3949,6 +3976,7 @@ struct RequestServer {
 		stopRequested = true;
 
 		auto us = cast(RequestServer*) &this; // just casting away shared though tbh this is improper and it should be protected by a mutex...
+		if(us.el)
 		foreach(lcm; us.lcms)
 			us.el.removeAnchor(lcm);
 
@@ -4069,6 +4097,8 @@ void serveEmbeddedHttpdProcesses(alias fun, CustomCgi = Cgi)(RequestServer* para
 							if(processPoolSize <= 1)
 								closeConnection = true;
 							//cgi = emplace!CustomCgi(cgiContainer, ir, &closeConnection);
+						} catch(ConnectionException ce) {
+							closeConnection = true;
 						} catch(HttpVersionNotSupportedException he) {
 							sendAll(ir.source, plainHttpError(false, "505 HTTP Version Not Supported", he));
 							closeConnection = true;
@@ -5631,6 +5661,7 @@ class ListeningConnectionManager {
 	version(D_OpenD) mixin EnableSynchronization;
 
 	RequestServer* requestServer;
+	string protocol;
 
 	deprecated void listen() {
 		startAccepting();
@@ -5642,8 +5673,6 @@ class ListeningConnectionManager {
 
 		el.run();
 
-		// FIXME: i typically stop this with ctrl+c which never
-		// actually gets here. i need to do a sigint handler.
 		if(cleanup)
 			cleanup();
 
@@ -5664,7 +5693,17 @@ class ListeningConnectionManager {
 					CgiSocket sn;
 					try
 						sn = listener.accept(); // don't need to do the acceptCancelable here since the epoll checks it better
-					catch(SocketAcceptException e) { return; }
+					catch(SocketAcceptException e) {
+						version(Posix) {
+							auto c = e.errorCode;
+							if(c == EBADF || c == EFAULT || c == EINVAL || c == ENOTSOCK)
+								throw e; // the listener is apparently broken, we can't recover from these
+							if(c == EMFILE || c == ENFILE || c == ENOBUFS || c == ENOMEM)
+								throw e; // these are in theory recoverable, like waiting for other requests to complete so resources are freed, buT
+							// really it is just EINTR, EAGAIN, EWOULDBLOCK we can definitely recover from
+						}
+						return;
+					}
 
 					cloexec(sn);
 					if(this.tcp) {
@@ -5685,7 +5724,8 @@ class ListeningConnectionManager {
 		}
 
 		requestServer.lcms ~= this;
-		requestServer.el.addAnchor(this);
+		if(requestServer.el)
+			requestServer.el.addAnchor(this);
 	}
 
 	//version(linux)
@@ -5877,6 +5917,8 @@ void sendAll(CgiSocket s, const(void)[] data, string file = __FILE__, size_t lin
 				continue;
 			}
 			throw new ConnectionException(s, lastSocketError, file, line);
+		} else if(amount == 0) {
+			throw new ConnectionException(s, "Connection closed", file, line);
 		}
 		assert(amount > 0);
 
