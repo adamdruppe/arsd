@@ -7,7 +7,11 @@
 	your own bindings (procedure found in the file comments). Details below.
 
 
-	I currently built against the version listed below and it uses UTF-16 strings.
+	I currently built against the version listed below and it uses UTF-16 strings. I have found
+	since 2025 they have fixed the ABI compatibility problem so you probably don't need to
+	update bindings and recompile for each specific version but I'll still list what I use.
+
+	November 2026: cef_binary_156.0.30+g6028375+chromium-156.0.8078.96_linux64_minimal.tar.bz2
 
 	November 2025: cef_binary_142.0.15+g6dfdb28+chromium-142.0.7444.176_linux64_minimal.tar.bz2
 
