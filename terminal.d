@@ -3326,6 +3326,7 @@ struct RealTimeConsoleInput {
 	}
 
 	private void taskSigHupHandler() {
+		version(Posix)
 		hangedUp = true;
 	}
 
@@ -4201,7 +4202,6 @@ struct RealTimeConsoleInput {
 			return null;
 		}
 
-
 		InputEvent[] doEscapeSequence(in char[] sequence) {
 
 			if(sequence.length > 3 && sequence[0 .. 3] == "\033[<") {
@@ -4244,8 +4244,9 @@ struct RealTimeConsoleInput {
 					if(getNext(y))
 						return null;
 
-					if(c == 'm')
+					if(c == 'm') {
 						isRelease = true;
+					}
 					else if(c == 'M')
 						isRelease = false;
 					else
@@ -4253,22 +4254,21 @@ struct RealTimeConsoleInput {
 
 
 					int buttonNumber;
-					bool isMovement = (buttonCode & 0b11) == 0b11;
-					if(!isRelease) {
-						buttonNumber = (buttonCode & 0b11);
-						if(buttonCode & 64)
-							buttonNumber += 3; // button 4 and 5 are sent as like button 1 and 2, but code | 64
-							// so button 1 == button 4 here
 
-						// note: buttonNumber == 0 means button 1 at this point
-						buttonNumber++; // hence this
+					buttonNumber = (buttonCode & 0b11);
+					if(buttonCode & 64)
+						buttonNumber += 3; // button 4 and 5 are sent as like button 1 and 2, but code | 64
+					if(buttonCode & 128)
+						buttonNumber += 7; // other buttons even furtehr
 
-						// apparently this considers middle to be button 2. but i want middle to be button 3.
-						if(buttonNumber == 2)
-							buttonNumber = 3;
-						else if(buttonNumber == 3)
-							buttonNumber = 2;
-					}
+					// note: buttonNumber == 0 means button 1 at this point
+					buttonNumber++; // hence this
+
+					// apparently this considers middle to be button 2. but i want middle to be button 3.
+					if(buttonNumber == 2)
+						buttonNumber = 3;
+					else if(buttonNumber == 3)
+						buttonNumber = 2;
 
 					auto modifiers = buttonCode & (0b0001_1100);
 						// 4 == shift
@@ -4277,10 +4277,11 @@ struct RealTimeConsoleInput {
 
 					MouseEvent m;
 
-					if(isMovement)
+					if(buttonCode & 32) {
 						m.eventType = MouseEvent.Type.Moved;
-					else
+					} else {
 						m.eventType = isRelease ? MouseEvent.Type.Released : MouseEvent.Type.Pressed;
+					}
 
 					if(buttonNumber == 0)
 						m.buttons = 0; // we don't actually know :(
@@ -4827,7 +4828,11 @@ struct MouseEvent {
 		Middle = 4, /// .
 		Right = 2, /// .
 		ScrollUp = 8, /// .
-		ScrollDown = 16 /// .
+		ScrollDown = 16, /// .
+		ScrollLeft = 32,
+		ScrollRight = 64,
+		Back = 128,
+		Forward = 256,
 	}
 	uint buttons; /// A mask of Button
 	int x; /// 0 == left side
