@@ -7852,39 +7852,78 @@ enum GetFilesResult {
 }
 
 /++
-	This is currently a simplified glob where only the * wildcard in the first or last position gets special treatment or a single * in the middle.
+	This is currently a simplified glob where * gets special treatment, but other pattern characters do not. I might change this later.
 
-	More things may be added later to be more like what Phobos supports.
+
+	Currently, * matches zero or more bytes of any value. Otherwise, other bytes must match exactly in the order they appear in the pattern. The entire filename must match for it to be considered a match.
+
+	If separator is non-zero and not `char_invalid`, spaces directly after the separator are ignored.
+
+	As a nod to the Windows convention, as a special case, `*.*` matches $(I all) files, including ones with a leading dot or ones with no dot at all.
+
+	As a nod to the Unix convention, a `*` matches all files EXCEPT ones that start with a leading dot. Those are only matched by `.*` (and `*.*` per the Windows rule).
+
+	An empty pattern matches no files. You might consider not calling this function at all in that case.
+
+	Matches are case-sensitive, since they work on the level of bytes, not characters.
+
+	History:
+		Support for multiple patterns (via the `separator` argument) was added on November 26, 2026 with an overhaul of the implementation.
 +/
-bool matchesFilePattern(scope const(char)[] name, scope const(char)[] pattern, char star = '*') {
-	if(pattern.length == 0)
-		return false;
-	if(pattern.length == 1 && pattern[0] == star)
-		return true;
-	if(pattern.length > 2 && pattern[0] == star && pattern[$-1] == star) {
-		// if the rest of pattern appears in name, it is good
-		return name.indexOf(pattern[1 .. $-1]) != -1;
-	} else if(pattern[0] == star) {
-		// if the rest of pattern is at end of name, it is good
-		return name.endsWith(pattern[1 .. $]);
-	} else if(pattern[$-1] == star) {
-		// if the rest of pattern is at start of name, it is good
-		return name.startsWith(pattern[0 .. $-1]);
-	} else if(pattern.length >= 3) {
-		char[1] starString = star;
-		auto idx = pattern.indexOf(starString[]);
-		if(idx != -1) {
-			auto lhs = pattern[0 .. idx];
-			auto rhs = pattern[idx + 1 .. $];
-			if(name.length >= lhs.length + rhs.length) {
-				return name.startsWith(lhs) && name.endsWith(rhs);
-			} else {
+bool matchesFilePattern(scope const(char)[] name, scope const(char)[] pattern, char star = '*', char separator = ';') {
+
+	bool scan(scope const(char)[] scanning, scope const(char)[] pattern) {
+		if(pattern == "*.*")
+			return true;
+
+		if(scanning.length && scanning[0] == '.') {
+			if(pattern.length == 0 || pattern[0] != '.')
 				return false;
+		}
+
+		bool consumeAllTillNext;
+		foreach(patternChar; pattern) {
+			if(patternChar == star) {
+				consumeAllTillNext = true;
+			} else {
+				if(consumeAllTillNext) {
+					consumeAllTillNext = false;
+					while(scanning.length && scanning[0] != patternChar)
+						scanning = scanning[1 .. $];
+				}
+				if(scanning.length == 0 || scanning[0] != patternChar)
+					return false;
+				scanning = scanning[1 .. $];
 			}
 		}
+		return (scanning.length == 0 || consumeAllTillNext);
 	}
 
-	return name == pattern;
+	bool skippingSpaces;
+	size_t begin = 0;
+	foreach(idx, patternChar; pattern) {
+		if(skippingSpaces && patternChar == ' ') {
+			begin = idx + 1;
+			continue;
+		}
+		skippingSpaces = false;
+		if(patternChar == separator) {
+			auto currentPattern = pattern[begin .. idx];
+			begin = idx + 1;
+			skippingSpaces = true;
+			if(scan(name, currentPattern))
+				return true;
+		}
+	}
+	pattern = pattern[begin .. $];
+	while(skippingSpaces && pattern.length && pattern[0] == ' ')
+		pattern = pattern[1 .. $];
+	if(pattern.length) {
+		if(scan(name, pattern))
+			return true;
+	}
+
+	return false;
 }
 
 unittest {
@@ -7897,6 +7936,19 @@ unittest {
 
 	assert("test.html".matchesFilePattern("t*.html"));
 	assert(!"test.html".matchesFilePattern("e*.html"));
+	assert("test.html".matchesFilePattern("t*s*.html"));
+	assert(!"test.html".matchesFilePattern("t*m*.html"));
+	assert("test.html".matchesFilePattern("t*e*.html")); // a * need not actually match anything
+
+	assert("test".matchesFilePattern("*.*"));
+	assert("test".matchesFilePattern("*"));
+	assert(!"test".matchesFilePattern(".*"));
+
+	assert(".test".matchesFilePattern("*.*"));
+	assert(!".test".matchesFilePattern("*"));
+	assert(".test".matchesFilePattern(".*"));
+
+	assert(".test".matchesFilePattern("*; .*"));
 }
 
 package(arsd) int indexOf(scope const(char)[] haystack, scope const(char)[] needle) {
@@ -7957,139 +8009,224 @@ unittest {
 	// linux does it by name, windows and bsd do it by handle/descriptor
 	// dispatches change event to either your thread or maybe the any task` queue.
 
+private class FileWatchImpl {
+
+	void delegate(FilePath filename, ChangeOperation op) changeHandler;
+
+	FilePath thisWatchName;
+
+	version(Arsd_core_epoll) {
+		import core.sys.linux.sys.inotify;
+
+		int watchId = -1;
+
+		this(void delegate(FilePath pathModified, ChangeOperation op) changeHandler, FilePath directoryToWatch) {
+			auto el = getThisThreadEventLoopImplementation();
+			this.changeHandler = changeHandler;
+			this.thisWatchName = directoryToWatch;
+
+			uint event_mask = IN_CREATE | IN_MODIFY  | IN_DELETE; // FIXME
+			CharzBuffer dtw = directoryToWatch.path;
+			auto watchId = inotify_add_watch(el.getInotifyFd(), dtw.ptr, event_mask);
+			if(watchId < -1)
+				throw new SystemApiException("inotify_add_watch", errno, [SavedArgument("path", LimitedVariant(directoryToWatch.path))]);
+
+			el.watchMappings[watchId] = this;
+		}
+
+		void dispose() {
+			auto el = getThisThreadEventLoopImplementation();
+			el.watchMappings.remove(watchId); // I could also do this on the IN_IGNORE notification but idk
+			inotify_rm_watch(el.inotifyfd, watchId);
+		}
+
+		// i want the logic here for grouping purposes, but the state is all local to the event loop, so this is called from there.
+		static void inotifyReady(CoreEventLoopImplementation el) {
+			// read from it
+			ubyte[256 /* NAME_MAX + 1 */ + inotify_event.sizeof] sbuffer;
+
+			auto ret = read(el.inotifyfd, sbuffer.ptr, sbuffer.length);
+			if(ret == -1) {
+				auto errno = errno;
+				if(errno == EAGAIN || errno == EWOULDBLOCK)
+					return;
+				throw new SystemApiException("read inotify", errno);
+			} else if(ret == 0) {
+				assert(0, "I don't think this is ever supposed to happen");
+			}
+
+			auto buffer = sbuffer[0 .. ret];
+
+			while(buffer.length > 0) {
+				inotify_event* event = cast(inotify_event*) buffer.ptr;
+				buffer = buffer[inotify_event.sizeof .. $];
+				char[] filename = cast(char[]) buffer[0 .. event.len];
+				buffer = buffer[event.len .. $];
+
+				// note that filename is padded with zeroes, so it is actually a stringz
+
+				if(auto obj = event.wd in el.watchMappings) {
+					auto reported = stringz(filename.ptr).borrow.idup; // FIXME: this is a relative path
+					// writeln(event.mask);
+					(*obj).changeHandler(
+						reported.length ? FilePath(reported) : obj.thisWatchName, // FIXME: this is a relative path
+						ChangeOperation.unknown // FIXME
+					);
+				} else {
+					// it has probably already been removed
+				}
+			}
+		}
+
+	}
+	else
+	version(Arsd_core_kqueue) {
+		int fd;
+		CallbackHelper cb;
+		FilePath path;
+
+		this(void delegate(FilePath pathModified, ChangeOperation op) changeHandler, FilePath fileToWatch) {
+			auto el = getThisThreadEventLoopImplementation();
+			this.changeHandler = changeHandler;
+			this.thisWatchName = fileToWatch;
+
+			this.path = fileToWatch;
+
+			kevent_t ev;
+
+			import core.sys.posix.fcntl;
+			CharzBuffer buffer = CharzBuffer(fileToWatch.path);
+			fd = ErrnoEnforce!open(buffer.ptr, O_RDONLY);
+			setCloExec(fd);
+
+			cb = new CallbackHelper(&triggered);
+
+			// FIXME: need to send to a worker thread if on the osx ui thread... or use the dispatch
+
+			EV_SET(&ev, fd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_CLEAR, NOTE_WRITE, 0, cast(void*) cb);
+			ErrnoEnforce!kevent(el.kqueuefd, &ev, 1, null, 0, null);
+		}
+
+		void dispose() {
+			ErrnoEnforce!close(fd);
+			fd = -1;
+		}
+
+		private void triggered() {
+			writeln("triggered");
+		}
+	}
+	else
+	version(Arsd_core_windows) {
+		OVERLAPPED overlapped;
+		HANDLE hDirectory;
+		ubyte[] buffer;
+		bool recursive;
+		FilePath directoryName;
+
+		this(void delegate(FilePath pathModified, ChangeOperation op) changeHandler, FilePath directoryToWatch, bool recursive) {
+			this.changeHandler = changeHandler;
+			buffer = new ubyte[](1024);
+			this.recursive = recursive;
+			this.directoryName = directoryToWatch;
+			this.thisWatchName = directoryToWatch;
+
+			WCharzBuffer wname = directoryToWatch.path;
+			hDirectory = CreateFileW(
+				wname.ptr,
+				GENERIC_READ,
+				FILE_SHARE_READ,
+				null,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS,
+				null
+			);
+			if(hDirectory == INVALID_HANDLE_VALUE)
+				throw new SystemApiException("CreateFileW", GetLastError());
+
+			requestRead();
+		}
+
+		void dispose() {
+			CancelIoEx(hDirectory, &overlapped);
+			CloseHandle(hDirectory);
+		}
+
+		void requestRead() {
+			DWORD ignored;
+			if(!ReadDirectoryChangesW(
+				hDirectory,
+				buffer.ptr,
+				cast(int) buffer.length,
+				recursive,
+				FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_FILE_NAME,
+				&ignored,
+				&overlapped,
+				&overlappedCompletionRoutine
+			)) {
+				auto error = GetLastError();
+				/+
+				if(error == ERROR_IO_PENDING) {
+					// not expected here, the docs say it returns true when queued
+				}
+				+/
+
+				throw new SystemApiException("ReadDirectoryChangesW", error);
+			}
+		}
+
+		extern(Windows)
+		static void overlappedCompletionRoutine(DWORD dwErrorCode, DWORD dwNumberOfBytesTransferred, LPOVERLAPPED lpOverlapped) @system {
+			typeof(this) rr = cast(typeof(this)) (cast(void*) lpOverlapped - typeof(this).overlapped.offsetof);
+
+			// dwErrorCode
+			auto response = rr.buffer[0 .. dwNumberOfBytesTransferred];
+
+			while(response.length) {
+				auto fni = cast(FILE_NOTIFY_INFORMATION*) response.ptr;
+				auto filename = fni.FileName[0 .. fni.FileNameLength];
+
+				if(fni.NextEntryOffset)
+					response = response[fni.NextEntryOffset .. $];
+				else
+					response = response[$..$];
+
+				// FIXME: I think I need to pin every overlapped op while it is pending
+				// and unpin it when it is returned. GC.addRoot... but i don't wanna do that
+				// every op so i guess i should do a refcount scheme similar to the other callback helper.
+
+				getThisThreadEventLoop.onNextTick(() {
+					rr.changeHandler(
+						FilePath(makeUtf8StringFromWindowsString(filename)), // FIXME: this is a relative path
+						ChangeOperation.unknown // FIXME this is fni.Action
+					);
+				});
+			}
+
+			rr.requestRead();
+		}
+	}
+}
+
+enum ChangeOperation {
+	unknown,
+	deleted, // NOTE_DELETE, IN_DELETE, FILE_NOTIFY_CHANGE_FILE_NAME
+	written, // NOTE_WRITE / NOTE_EXTEND / NOTE_TRUNCATE, IN_MODIFY, FILE_NOTIFY_CHANGE_LAST_WRITE / FILE_NOTIFY_CHANGE_SIZE
+	renamed, // NOTE_RENAME, the moved from/to in linux, FILE_NOTIFY_CHANGE_FILE_NAME
+	metadataChanged // NOTE_ATTRIB, IN_ATTRIB, FILE_NOTIFY_CHANGE_ATTRIBUTES
+
+	// there is a NOTE_OPEN on freebsd 13, and the access change on Windows. and an open thing on linux. so maybe i can do note open/note_read too.
+}
+
 /++
 	PARTIALLY IMPLEMENTED / NOT STABLE
 
 +/
 class DirectoryWatcher {
 	private {
-		version(Arsd_core_windows) {
-			OVERLAPPED overlapped;
-			HANDLE hDirectory;
-			ubyte[] buffer;
-
-			extern(Windows)
-			static void overlappedCompletionRoutine(DWORD dwErrorCode, DWORD dwNumberOfBytesTransferred, LPOVERLAPPED lpOverlapped) @system {
-				typeof(this) rr = cast(typeof(this)) (cast(void*) lpOverlapped - typeof(this).overlapped.offsetof);
-
-				// dwErrorCode
-				auto response = rr.buffer[0 .. dwNumberOfBytesTransferred];
-
-				while(response.length) {
-					auto fni = cast(FILE_NOTIFY_INFORMATION*) response.ptr;
-					auto filename = fni.FileName[0 .. fni.FileNameLength];
-
-					if(fni.NextEntryOffset)
-						response = response[fni.NextEntryOffset .. $];
-					else
-						response = response[$..$];
-
-					// FIXME: I think I need to pin every overlapped op while it is pending
-					// and unpin it when it is returned. GC.addRoot... but i don't wanna do that
-					// every op so i guess i should do a refcount scheme similar to the other callback helper.
-
-					rr.changeHandler(
-						FilePath(makeUtf8StringFromWindowsString(filename)), // FIXME: this is a relative path
-						ChangeOperation.unknown // FIXME this is fni.Action
-					);
-				}
-
-				rr.requestRead();
-			}
-
-			void requestRead() {
-				DWORD ignored;
-				if(!ReadDirectoryChangesW(
-					hDirectory,
-					buffer.ptr,
-					cast(int) buffer.length,
-					recursive,
-					FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION | FILE_NOTIFY_CHANGE_FILE_NAME,
-					&ignored,
-					&overlapped,
-					&overlappedCompletionRoutine
-				)) {
-					auto error = GetLastError();
-					/+
-					if(error == ERROR_IO_PENDING) {
-						// not expected here, the docs say it returns true when queued
-					}
-					+/
-
-					throw new SystemApiException("ReadDirectoryChangesW", error);
-				}
-			}
-		} else version(Arsd_core_epoll) {
-			static int inotifyfd = -1; // this is TLS since it is associated with the thread's event loop
-			static ICoreEventLoop.UnregisterToken inotifyToken;
-			static CallbackHelper inotifycb;
-			static DirectoryWatcher[int] watchMappings;
-
-			static ~this() {
-				if(inotifyfd != -1) {
-					close(inotifyfd);
-					inotifyfd = -1;
-				}
-			}
-
-			import core.sys.linux.sys.inotify;
-
-			int watchId = -1;
-
-			static void inotifyReady() {
-				// read from it
-				ubyte[256 /* NAME_MAX + 1 */ + inotify_event.sizeof] sbuffer;
-
-				auto ret = read(inotifyfd, sbuffer.ptr, sbuffer.length);
-				if(ret == -1) {
-					auto errno = errno;
-					if(errno == EAGAIN || errno == EWOULDBLOCK)
-						return;
-					throw new SystemApiException("read inotify", errno);
-				} else if(ret == 0) {
-					assert(0, "I don't think this is ever supposed to happen");
-				}
-
-				auto buffer = sbuffer[0 .. ret];
-
-				while(buffer.length > 0) {
-					inotify_event* event = cast(inotify_event*) buffer.ptr;
-					buffer = buffer[inotify_event.sizeof .. $];
-					char[] filename = cast(char[]) buffer[0 .. event.len];
-					buffer = buffer[event.len .. $];
-
-					// note that filename is padded with zeroes, so it is actually a stringz
-
-					if(auto obj = event.wd in watchMappings) {
-						(*obj).changeHandler(
-							FilePath(stringz(filename.ptr).borrow.idup), // FIXME: this is a relative path
-							ChangeOperation.unknown // FIXME
-						);
-					} else {
-						// it has probably already been removed
-					}
-				}
-			}
-		} else version(Arsd_core_kqueue) {
-			int fd;
-			CallbackHelper cb;
-		}
-
-		FilePath path;
-		string globPattern;
-		bool recursive;
-		void delegate(FilePath filename, ChangeOperation op) changeHandler;
+		FileWatchImpl[] watches;
 	}
 
-	enum ChangeOperation {
-		unknown,
-		deleted, // NOTE_DELETE, IN_DELETE, FILE_NOTIFY_CHANGE_FILE_NAME
-		written, // NOTE_WRITE / NOTE_EXTEND / NOTE_TRUNCATE, IN_MODIFY, FILE_NOTIFY_CHANGE_LAST_WRITE / FILE_NOTIFY_CHANGE_SIZE
-		renamed, // NOTE_RENAME, the moved from/to in linux, FILE_NOTIFY_CHANGE_FILE_NAME
-		metadataChanged // NOTE_ATTRIB, IN_ATTRIB, FILE_NOTIFY_CHANGE_ATTRIBUTES
-
-		// there is a NOTE_OPEN on freebsd 13, and the access change on Windows. and an open thing on linux. so maybe i can do note open/note_read too.
-	}
 
 	/+
 		Windows and Linux work best when you watch directories. The operating system tells you the name of files as they change.
@@ -8125,85 +8262,58 @@ class DirectoryWatcher {
 		You should always offer some way for the user to force a refresh and not rely on notifications being present; they are a convenience when they work, not an always reliable method.
 	+/
 	this(FilePath directoryToWatch, string globPattern, bool recursive, void delegate(FilePath pathModified, ChangeOperation op) dg) {
-		this.path = directoryToWatch;
-		this.globPattern = globPattern;
-		this.recursive = recursive;
-		this.changeHandler = dg;
 
-		version(Arsd_core_windows) {
-			WCharzBuffer wname = directoryToWatch.path;
-			buffer = new ubyte[](1024);
-			hDirectory = CreateFileW(
-				wname.ptr,
-				GENERIC_READ,
-				FILE_SHARE_READ,
-				null,
-				OPEN_EXISTING,
-				FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_BACKUP_SEMANTICS,
-				null
-			);
-			if(hDirectory == INVALID_HANDLE_VALUE)
-				throw new SystemApiException("CreateFileW", GetLastError());
+		void patternFilterer(FilePath pathModified, ChangeOperation op) {
+			if(pathModified.filename.matchesFilePattern(globPattern))
+				dg(pathModified, op);
+		}
 
-			requestRead();
+		version(Windows) {
+			watches ~= new FileWatchImpl(&patternFilterer, directoryToWatch, recursive);
 		} else version(Arsd_core_epoll) {
-			auto el = getThisThreadEventLoop();
-
-			// no need for sync because it is thread-local
-			if(inotifyfd == -1) {
-				inotifyfd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-				if(inotifyfd == -1)
-					throw new SystemApiException("inotify_init1", errno);
-
-				inotifycb = new CallbackHelper(&inotifyReady);
-				inotifyToken = el.addCallbackOnFdReadable(inotifyfd, inotifycb);
-			}
-
-			uint event_mask = IN_CREATE | IN_MODIFY  | IN_DELETE; // FIXME
-			CharzBuffer dtw = directoryToWatch.path;
-			auto watchId = inotify_add_watch(inotifyfd, dtw.ptr, event_mask);
-			if(watchId < -1)
-				throw new SystemApiException("inotify_add_watch", errno, [SavedArgument("path", LimitedVariant(directoryToWatch.path))]);
-
-			watchMappings[watchId] = this;
-
-			// FIXME: recursive needs to add child things individually
-
+			watches ~= new FileWatchImpl(&patternFilterer, directoryToWatch);
+			// FIXME: if recursive, scan for subdirectories too
 		} else version(Arsd_core_kqueue) {
-			auto el = getThisThreadEventLoopImplementation();
+			watches ~= new FileWatchImpl(&patternFilterer, directoryToWatch);
 
-			// FIXME: need to scan for globPattern
+			// FIXME: need to scan for globPattern and add the existing files too
 			// when a new file is added, i'll have to diff my list to detect it and open it too
 			// and recursive might need to scan down too.
-
-			kevent_t ev;
-
-			import core.sys.posix.fcntl;
-			CharzBuffer buffer = CharzBuffer(directoryToWatch.path);
-			fd = ErrnoEnforce!open(buffer.ptr, O_RDONLY);
-			setCloExec(fd);
-
-			cb = new CallbackHelper(&triggered);
-
-			EV_SET(&ev, fd, EVFILT_VNODE, EV_ADD | EV_ENABLE | EV_CLEAR, NOTE_WRITE, 0, cast(void*) cb);
-			ErrnoEnforce!kevent(el.kqueuefd, &ev, 1, null, 0, null);
 		} else assert(0, "Not yet implemented for this platform");
 	}
 
-	private void triggered() {
-		writeln("triggered");
+	/++
+		History:
+			Added November 18, 2026
+	+/
+	this(FilePath[] filesToWatch, void delegate(FilePath pathModified, ChangeOperation op) dg) {
+		version(Windows) {
+			// we need to open the directories and filter the events
+			string[string] directories;
+			foreach(file; filesToWatch) {
+				auto dn = file.directoryName;
+				if(dn in directories)
+					continue;
+				directories[dn] = dn;
+				watches ~= new FileWatchImpl(dg, FilePath(dn), false);
+			}
+		} else version(Arsd_core_epoll) {
+			// can open each file individually on the inotify
+			foreach(file; filesToWatch) {
+				watches ~= new FileWatchImpl(dg, file);
+			}
+		} else version(Arsd_core_kqueue) {
+			// can open each file individually on the kqueue
+			foreach(file; filesToWatch) {
+				watches ~= new FileWatchImpl(dg, file);
+			}
+		} else assert(0, "Not yet implemented for this platform");
 	}
 
 	void dispose() {
-		version(Arsd_core_windows) {
-			CloseHandle(hDirectory);
-		} else version(Arsd_core_epoll) {
-			watchMappings.remove(watchId); // I could also do this on the IN_IGNORE notification but idk
-			inotify_rm_watch(inotifyfd, watchId);
-		} else version(Arsd_core_kqueue) {
-			ErrnoEnforce!close(fd);
-			fd = -1;
-		}
+		foreach(watch; watches)
+			watch.dispose();
+		watches = null;
 	}
 }
 
@@ -10080,10 +10190,30 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 	version(Arsd_core_epoll) {
 
 		import core.sys.linux.epoll;
+		import core.sys.linux.sys.inotify;
 		import core.sys.linux.sys.eventfd;
 
 		int epollfd = -1;
 		int wakeFd = -1;
+
+		int inotifyfd = -1;
+		ICoreEventLoop.UnregisterToken inotifyToken;
+		CallbackHelper inotifycb;
+		FileWatchImpl[int] watchMappings;
+
+		int getInotifyFd() {
+			// inotify is initialized lazily, thus separate from the other initialize platform stuff
+			if(inotifyfd == -1) {
+				inotifyfd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+				if(inotifyfd == -1)
+					throw new SystemApiException("inotify_init1", errno);
+
+				inotifycb = new CallbackHelper(() { FileWatchImpl.inotifyReady(this); }, false );
+				inotifyToken = this.addCallbackOnFdReadable(inotifyfd, inotifycb);
+			}
+
+			return inotifyfd;
+		}
 
 		void initialize_Platform() {
 			assert(epollfd == -1, "initialized twice");
@@ -10135,6 +10265,15 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 		void teardown_Platform() {
 			import core.sys.posix.fcntl;
 			import core.sys.posix.unistd;
+
+			if(inotifyfd != -1) {
+				inotifyToken.unregister();
+				close(inotifyfd);
+				inotifyfd = -1;
+				watchMappings = null;
+				inotifycb = null;
+				inotifyToken = typeof(inotifyToken).init;
+			}
 
 			close(epollfd);
 			epollfd = -1;
@@ -11540,7 +11679,7 @@ class ExternalProcess : Future!CompletedProcessInfo {
 	}
 
 	version(Posix)
-	package {
+	public /*package*/ {
 		// if you use the override thing, it is YOUR responsibility to close them!
 		int overrideStdin = -2;
 		int overrideStdout = -2;
@@ -11584,7 +11723,7 @@ class ExternalProcess : Future!CompletedProcessInfo {
 	}
 
 	version(Windows)
-	package {
+	public /*package*/ {
 		// if you use the override thing, it is YOUR responsibility to close them!
 		HANDLE overrideStdin = INVALID_HANDLE_VALUE;
 		HANDLE overrideStdout = INVALID_HANDLE_VALUE;
@@ -11995,7 +12134,7 @@ class ExternalProcess : Future!CompletedProcessInfo {
 		import core.sys.posix.unistd;
 		import core.sys.posix.fcntl;
 
-		package pid_t pid = -1;
+		public /*package*/ pid_t pid = -1;
 
 		public void delegate() beforeExec;
 
@@ -12112,6 +12251,9 @@ class ExternalProcess : Future!CompletedProcessInfo {
 /// ditto
 struct CompletedProcessInfo {
 	int status;
+
+	// Duration cpuTime;
+	// int maxRss;
 }
 
 // FIXME: comment this out
