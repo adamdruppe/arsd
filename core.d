@@ -1714,6 +1714,46 @@ unittest {
 	assert(a > (a / 2).quotient);
 }
 
+/++
+
++/
+struct Optional(T) {
+	private T value_;
+	private bool hasValue_;
+
+	///
+	public T value() inout {
+		assert(hasValue);
+		return value_;
+	}
+	///
+	public bool hasValue() const {
+		return hasValue_;
+	}
+
+	///
+	public void clear() {
+		value_ = T.init;
+		hasValue_ = false;
+	}
+
+	///
+	public @implicit this(T value) {
+		this.opAssign(value);
+	}
+
+	///
+	public void opAssign(T rhs) {
+		this.hasValue_ = true;
+		this.value_ = value;
+	}
+
+	///
+	public bool opCast(R : bool)() const {
+		return hasValue_;
+	}
+}
+
 // package
 alias extern(C) int function(scope const void*, scope const void*) @system Comparator;
 
@@ -1905,7 +1945,7 @@ struct OwnedClass(Class) {
 // might move RecyclableMemory here
 
 version(Posix)
-package(arsd) void makeNonBlocking(int fd) {
+/*package(arsd)*/ void makeNonBlocking(int fd) {
 	import core.sys.posix.fcntl;
 	auto flags = fcntl(fd, F_GETFL, 0);
 	if(flags == -1)
@@ -3895,9 +3935,11 @@ void arsd_core_init(int numberOfWorkers = 0, int maxNumberOfHelpers = 0) {
 /++
 
 +/
-void arsd_core_run() {
-	getThisThreadEventLoop(EventLoopType.Ui).run(() => false);
+int arsd_core_run() {
+	if(auto ret = getThisThreadEventLoop(EventLoopType.Ui).run())
+		return ret.value;
 	getThisThreadEventLoop().exitApplication; // to ensure the workers are all closed
+	return 0;
 }
 
 version(Windows)
@@ -3916,10 +3958,19 @@ class PosixFdReader_ex {
 +/
 interface ICoreEventLoop {
 	/++
-		Runs the event loop for this thread until the `until` delegate returns `true`.
+		Runs the event loop for this thread until the `until` delegate returns `true` or until the event loop reports it would hang with no work to do.
+
+		Returns:
+			An `int` if exiting the application was requested. If so, you should return [ICoreEventLoop.exitCodeRequested] from `main`. Write it like:
+
+			---
+			if(auto ret = getThisThreadEventLoop().run())
+				return ret.value;
+			---
 	+/
-	final void run(scope bool delegate() until = null) {
+	final Optional!int run(scope bool delegate() until = null) {
 		exitApplicationRequested = false;
+		exitCodeRequested_ = 0;
 
 		try
 		while(!exitApplicationRequested && (until is null || !until())) {
@@ -3927,11 +3978,11 @@ interface ICoreEventLoop {
 			if(ror.result == RunOnceResult.Possibilities.NoWorkToDo) {
 				if(until is null)
 					exitApplication();
-				return;
+				break;
 			}
 		}
 		catch(Throwable t) {
-			exitApplication();
+			exitApplication(1);
 			clearThisThreadQueue();
 			throw t;
 		}
@@ -3939,6 +3990,16 @@ interface ICoreEventLoop {
 		if(exitApplicationRequested)
 			clearThisThreadQueue(); // the cancellations might queue some cleanup work
 		// writeln("exiting loop ", (cast(CoreEventLoopImplementation)(this)).eventLoopType);
+
+		if(exitApplicationRequested)
+			return Optional!int(exitCodeRequested);
+		else
+			return Optional!int.init;
+	}
+
+	/// ditto
+	final static int exitCodeRequested() {
+		return exitCodeRequested_;
 	}
 
 	/++
@@ -3963,13 +4024,33 @@ interface ICoreEventLoop {
 
 	void setSdpyTimeout(int function() fn);
 	private __gshared bool exitApplicationRequested;
+	private __gshared int exitCodeRequested_;
 
-	final static void exitApplication(int code = 0, string file = __FILE__, size_t line = __LINE__) {
+	/++
+		Requests the application exit as soon as progress in an orderly fashion by finishing immediate work-in-progress and cancelling the rest.
+
+		If you pass a finite time to `forceTerminationAfter`, it will forcibly kill the application after that time if it has not yet exited.
+	+/
+	final static void exitApplication(int code = 0, Duration forceTerminationAfter = Duration.max, string file = __FILE__, size_t line = __LINE__) {
 		// writeln("EXIT ", file, " ", line);
+
+		enum minimumForceTime = 5.msecs;
+		if(forceTerminationAfter != Duration.max) {
+			if(forceTerminationAfter < minimumForceTime)
+				forceTerminationAfter = minimumForceTime;
+			auto watchdogThread = new Thread(() {
+				import core.stdc.stdlib;
+				exit(-9);
+				assert(0);
+			});
+			watchdogThread.isDaemon = true;
+			watchdogThread.start();
+		}
 
 		if(exitApplicationRequested)
 			return;
 		exitApplicationRequested = true;
+		exitCodeRequested_ = code;
 
 		// uninstall the SIGINT handler so if exit hangs, the user can press ctrl+c again to force exit more easily
 		version(Posix) {
@@ -10291,6 +10372,9 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 					// Means child stopped, terminated, or continued. Not necessarily just terminated!
 
 					import core.sys.posix.sys.wait;
+
+					// FIXME: on linux, i can pull /proc/pid/stat for some info. can waitid() (not waitpid) with WNOWAIT to find the pid to pull the stats before doing waitpid to actually reap it. sigaction can also get pid info but this might be coalesced so waitid is more reliable i think.
+					// on Windows, GetProcessMemoryInfo and GetProcessTimes can be called before i CloseHandle the process.
 
 					int status;
 					auto pid = waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED);
