@@ -83,6 +83,12 @@ version(Windows) {
 	RawCommandLine toNativeProcessArguments(string[] argv) {
 		return RawCommandLine(argvToConventionalWindowsCommandLine(argv));
 	}
+
+	import core.sys.windows.windows;
+
+	HANDLE inheritableStdin() { return GetStdHandle(STD_INPUT_HANDLE); }
+	HANDLE inheritableStdout() { return GetStdHandle(STD_OUTPUT_HANDLE); }
+	HANDLE inheritableStderr() { return GetStdHandle(STD_ERROR_HANDLE); }
 } else {
 	alias NativeProcessArguments = string[];
 
@@ -94,6 +100,10 @@ version(Windows) {
 	NativeProcessArguments toNativeProcessArguments(string[] argv) {
 		return argv;
 	}
+
+	enum int inheritableStdin = 0;
+	enum int inheritableStdout = 1;
+	enum int inheritableStderr = 2;
 }
 
 /++
