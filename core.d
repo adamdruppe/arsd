@@ -4216,30 +4216,30 @@ interface ICoreEventLoop {
 							// FIXME: i need to store in the callback if it is supposed to be recurring
 							// since rn it dispatch_source_cancel's in there immediately to pretend it one off
 							auto input_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, dispatch_get_main_queue());
-							dispatch_source_set_event_handler(input_src, cb.asObjcBlockWithAutoCancel(&readDispatchSource));
+							dispatch_source_set_event_handler(input_src, recurring ? cb.asObjcBlockWithRecurringBehavior : cb.asObjcBlockWithAutoCancel(&cb.readDispatchSource));
 							dispatch_activate(input_src);
 							//dispatch_resume(input_src);
 
-							if(readDispatchSource) {
-								dispatch_source_cancel(readDispatchSource);
-								dispatch_release(readDispatchSource);
+							if(cb.readDispatchSource) {
+								dispatch_source_cancel(cb.readDispatchSource);
+								dispatch_release(cb.readDispatchSource);
 							}
 
-							readDispatchSource = input_src;
+							cb.readDispatchSource = input_src;
 						}
 
 						if(writable) {
 							auto input_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, fd, 0, dispatch_get_main_queue());
-							dispatch_source_set_event_handler(input_src, cb.asObjcBlockWithAutoCancel(&writeDispatchSource));
+							dispatch_source_set_event_handler(input_src, cb.asObjcBlockWithAutoCancel(&cb.writeDispatchSource));
 							dispatch_activate(input_src);
 							//dispatch_resume(input_src);
 
-							if(writeDispatchSource) {
-								dispatch_source_cancel(writeDispatchSource);
-								dispatch_release(writeDispatchSource);
+							if(cb.writeDispatchSource) {
+								dispatch_source_cancel(cb.writeDispatchSource);
+								dispatch_release(cb.writeDispatchSource);
 							}
 
-							writeDispatchSource = input_src;
+							cb.writeDispatchSource = input_src;
 						}
 
 						/+
@@ -4279,15 +4279,15 @@ interface ICoreEventLoop {
 					}
 				} else version(Arsd_core_kqueue) {
 					version(Arsd_core_dispatch) {
-						if(readDispatchSource) {
-							dispatch_source_cancel(readDispatchSource);
-							dispatch_release(readDispatchSource);
-							readDispatchSource = null;
+						if(cb && cb.readDispatchSource) {
+							dispatch_source_cancel(cb.readDispatchSource);
+							dispatch_release(cb.readDispatchSource);
+							cb.readDispatchSource = null;
 						}
-						if(writeDispatchSource) {
-							dispatch_source_cancel(writeDispatchSource);
-							dispatch_release(writeDispatchSource);
-							writeDispatchSource = null;
+						if(cb && cb.writeDispatchSource) {
+							dispatch_source_cancel(cb.writeDispatchSource);
+							dispatch_release(cb.writeDispatchSource);
+							cb.writeDispatchSource = null;
 						}
 					}
 
@@ -4301,11 +4301,6 @@ interface ICoreEventLoop {
 
 			bool opCast(T:bool)() {
 				return impl !is null;
-			}
-
-			version(Arsd_core_dispatch) {
-				dispatch_source_t readDispatchSource;
-				dispatch_source_t writeDispatchSource;
 			}
 		}
 
@@ -4450,6 +4445,11 @@ private struct UserModeCallback {
 // the GC may not be able to see this! remember, it can be hidden inside kernel buffers
 package(arsd) /*private*/ class CallbackHelper { // still in use directly by arsd.cgi rn
 	import core.memory;
+
+	version(Arsd_core_dispatch) {
+		dispatch_source_t readDispatchSource;
+		dispatch_source_t writeDispatchSource;
+	}
 
 	version(Windows)
 	void callAfterBeingQueuedFromThreadpoolWait() {
@@ -10452,6 +10452,7 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 
 		return wasHandledAtAll;
 	}
+
 
 	void cancelAllTasks() {
 		auto task = this.taskRoot;
