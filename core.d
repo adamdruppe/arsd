@@ -173,6 +173,10 @@ else
 
 import core.time;
 
+public alias minutes = core.time.minutes;
+public alias seconds = core.time.seconds;
+public alias msecs   = core.time.msecs;
+
 version(OSXCocoa) {
 	version(ArsdNoCocoa)
 		enum bool UseCocoa = false;
@@ -4391,6 +4395,11 @@ private CoreEventLoopImplementation getThisThreadEventLoopImplementation(EventLo
 
 private __gshared CoreEventLoopImplementation uiThreadLoop;
 
+package void wakeUiThread() {
+	assert(uiThreadLoop);
+	uiThreadLoop.wake();
+}
+
 void markAsUiThread() {
 	getThisThreadEventLoop(EventLoopType.Ui);
 }
@@ -8142,14 +8151,16 @@ private class FileWatchImpl {
 				null
 			);
 			if(hDirectory == INVALID_HANDLE_VALUE)
-				throw new SystemApiException("CreateFileW", GetLastError());
+				throw new SystemApiException("CreateFileW watch", GetLastError());
 
 			requestRead();
+			getThisThreadEventLoop.addAnchor(this);
 		}
 
 		void dispose() {
 			CancelIoEx(hDirectory, &overlapped);
 			CloseHandle(hDirectory);
+			getThisThreadEventLoop.removeAnchor(this);
 		}
 
 		void requestRead() {
@@ -8292,6 +8303,8 @@ class DirectoryWatcher {
 			string[string] directories;
 			foreach(file; filesToWatch) {
 				auto dn = file.directoryName;
+				if(dn.length == 0)
+					dn = ".";
 				if(dn in directories)
 					continue;
 				directories[dn] = dn;
@@ -10339,8 +10352,8 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 					// FIXME: or if it is an error...
 					// EPOLLERR - write end of pipe when read end closed or other error. and EPOLLHUP - terminal hangup or read end when write end close (but it will give 0 reading after that soon anyway)
 
-					if(cbObject)
-						cbObject.call();
+					assert(cbObject !is null);
+					cbObject.call();
 				}
 			}
 
@@ -10358,10 +10371,26 @@ private class CoreEventLoopImplementation : ICoreEventLoop {
 
 		UnregisterToken registerFd_Platform(int fd) {
 			epoll_event event;
-			event.data.ptr = null;
+
+			CallbackHelper cbObject;
+			cbObject = new CallbackHelper(() {
+				// if an error happens, we need to do SOMETHING, even if there's no listener or else we get stuck in mystery problems. don't want to close the file; whomever tried to add it to the loop must still have a reference to it, but we don't want to do absolutely nothing.
+				debug {
+					if(auto ri = fd in registeredItems)
+						writeln("epoll hup/err on ", *ri);
+					else
+						writeln("epoll hup/err on ", fd);
+				}
+
+				// FIXME: this cbObject leaks as nobody ever frees it when we unsubscribe. all needs fixing
+			});
+
+			event.data.ptr = cast(void*) cbObject;
 			// EPOLLEXCLUSIVE can only be used on add, then it disables mod.
 			// so it needs special treatment here. ugh.
-			event.events = EPOLLERR;// | EPOLLEXCLUSIVE;
+			//
+			// and ET is important here becasue error and hup can still happen and we don't want that to trigger too much until someone actually subscribes
+			event.events = EPOLLET | EPOLLERR;// | EPOLLEXCLUSIVE;
 			if(epoll_ctl(epollfd, EPOLL_CTL_ADD, fd, &event) == -1)
 				throw new ErrnoApiException("epoll_ctl", errno);
 
@@ -12115,7 +12144,7 @@ class ExternalProcess : Future!CompletedProcessInfo {
 	}
 
 	version(Windows) {
-		private HANDLE handle;
+		public /*private*/ HANDLE handle;
 		private FilePath program;
 		private string commandLine;
 		private ICoreEventLoop.UnregisterToken procRegistration;

@@ -491,6 +491,8 @@ void main() {
 
 		On October 9, 2026, the default format of responses using the [DispatcherMain], etc., changed to check the Accept header and some other heuristics. It generally assumes json unless html is requested. The way to request a format changed from `format=...` to `__format=...`.
 
+		On December 3, 2026, the dispatcher will output `204 No Content` when you return `void` unless you write something else to the cgi object before returning, and OPTIONS request handling changed.
+
 		Note: I'm actually trying to phase out the different build modes by default, in favor of using command line switches and/or function calls at runtime. I'll probably never *fully* remove them, but I'm moving toward compile switches disabling runtime detection and/or setting defaults instead of actually changing the build.
 +/
 module arsd.cgi;
@@ -2504,12 +2506,24 @@ class Cgi {
 	}
 	private string responseContentType = null;
 
-	/// Adds a custom header. It should be the name: value, but without any line terminator.
-	/// For example: header("X-My-Header: Some value");
-	/// Note you should use the specialized functions in this object if possible to avoid
-	/// duplicates in the output.
+	/++
+		Adds a custom header. If you call this twice with the same settings, the header will be duplicated.
+
+
+		It should be the name: value, but without any line terminator, for example: `header("X-My-Header: Some value");`, or you can pass header name and value separately, like `header("X-My-Header", "Some value");`.
+
+		Note you should use the specialized functions in this object if possible to avoid duplicates in the output.
+
+		History:
+			The overload with separate name and value arguments was added December 5, 2026.
+	+/
 	void header(string h) {
 		customHeaders ~= h;
+	}
+
+	/// ditto
+	void header(string name, string value) {
+		header(name ~ ": " ~ value);
 	}
 
 	/++
@@ -2539,6 +2553,8 @@ class Cgi {
 	}
 
 	private void prepHeaders(const(void)[] t, bool isAll, StackBuffer* buffer) {
+		bool hasContent = responseStatus != "204 No Content";
+
 		string terminator = "\n";
 		if(rawDataOutput !is null)
 			terminator = "\r\n";
@@ -2604,22 +2620,26 @@ class Cgi {
 				buffer.add("Expires: Tue, 31 Dec 2030 14:00:00 GMT", terminator); // FIXME: should not be more than one year in the future
 			}
 		}
-		if(responseContentType !is null) {
-			buffer.add("Content-Type: ", responseContentType, terminator);
-		} else
-			buffer.add("Content-Type: text/html; charset=utf-8", terminator);
 
-		if(gzipResponse && acceptsGzip && isAll) { // FIXME: isAll really shouldn't be necessary
+		if(hasContent) {
+			if(responseContentType !is null) {
+				buffer.add("Content-Type: ", responseContentType, terminator);
+			} else
+				buffer.add("Content-Type: text/html; charset=utf-8", terminator);
+		}
+
+		if(hasContent && gzipResponse && acceptsGzip && isAll) { // FIXME: isAll really shouldn't be necessary
 			buffer.add("Content-Encoding: gzip", terminator);
 		}
 
 
 		if(!isAll) {
 			if(nph && !http10) {
-				buffer.add("Transfer-Encoding: chunked", terminator);
+				if(hasContent)
+					buffer.add("Transfer-Encoding: chunked", terminator);
 				responseChunked = true;
 			}
-		} else {
+		} else if(hasContent) {
 			buffer.add("Content-Length: ");
 			buffer.add(t.length);
 			buffer.add(terminator);
@@ -2996,7 +3016,10 @@ Cgi dummyCgi(Cgi.RequestMethod method = Cgi.RequestMethod.GET, string url = null
 }
 
 /++
-	A helper test class for request handler unittests.
+	A helper test class for request handler unittests. This works through cgi.d's command line ([RequestServer.trySimulatedRequest]) parser rather than through a network connection.
+
+
+	You can test your program in several layers. At the top is actually starting a server and opening it in your browser (or whatever), just like a real user would. At the bottom, you can try to unittest your individual functions. This class gives you something in the middle.
 +/
 class CgiTester {
 	private {
@@ -3028,10 +3051,20 @@ class CgiTester {
 	}
 
 	/++
-		Pass a reference to your request handler when creating the tester.
+		Pass a reference to your request handler when creating the tester. Optionally, pass a `corsOrigin` if you want the requests to simulate browser cross-origin request sharing.
+
+		Parameters:
+
+			requestHandler = pointer to the low-level request handler. If you are using [DispatcherMain], you can pass a pointer to the default with `&handler` so long as you are in the same module as the mixin.
+
+			corsOrigin = a simulated cors origin, in a format like `"http://localhost:3333"`. Set to `null` if you don't want to simulate CORS at all. Note you can set the string `"null"` if you want to simulate a cors request from a null origin (this is what browsers do if a data uri tries to fetch, for example).
+
+		Bugs:
+			My CORS thing might not follow the rules perfectly, I suggest you still do end-to-end testing in a real browser too, and use this just as a fail-fast test of basic functionality.
 	+/
-	this(void function(Cgi) requestHandler) {
+	this(void function(Cgi) requestHandler, string corsOrigin = null) {
 		this.requestHandler = requestHandler;
+		this.corsOrigin = corsOrigin;
 	}
 
 	/++
@@ -3058,6 +3091,30 @@ class CgiTester {
 	Response POST(string url, string[] args = null) {
 		return executeTest("POST", url, args);
 	}
+	/// ditto
+	Response OPTIONS(string url, string[] args = null) {
+		return executeTest("OPTIONS", url, args);
+	}
+	/// ditto
+	Response PUT(string url, string[] args = null) {
+		return executeTest("PUT", url, args);
+	}
+	/// ditto
+	Response PATCH(string url, string[] args = null) {
+		return executeTest("PATCH", url, args);
+	}
+	/// ditto
+	Response DELETE(string url, string[] args = null) {
+		return executeTest("DELETE", url, args);
+	}
+	/// ditto
+	Response HEAD(string url, string[] args = null) {
+		return executeTest("HEAD", url, args);
+	}
+	/// ditto
+	Response QUERY(string url, string[] args = null) {
+		return executeTest("QUERY", url, args);
+	}
 
 	/// ditto
 	Response executeTest(string method, string url, string[] args) {
@@ -3065,6 +3122,8 @@ class CgiTester {
 		void outputSink(const(ubyte)[] data) {
 			outputtedRawData ~= data;
 		}
+		if(corsOrigin)
+			args ~= ["--header", "Origin: " ~ corsOrigin];
 		auto cgi = new Cgi(["test", method, url] ~ args, &outputSink);
 		cgi.testInProcess = this;
 		scope(exit) cgi.dispose();
@@ -3113,6 +3172,7 @@ class CgiTester {
 	}
 
 	private void function(Cgi) requestHandler;
+	private string corsOrigin;
 }
 
 
@@ -3258,6 +3318,226 @@ mixin template CustomCgiDispatcherMain(CustomCgi, size_t maxContentLength, Dispa
 	class GenericPresenter : WebPresenter!GenericPresenter {}
 	mixin CustomCgiDispatcherMain!(CustomCgi, maxContentLength, GenericPresenter, DispatcherArgs);
 
+}
+
+/++
+	Do not think of URLs as strings with placeholders. Instead, remember that they were originally based on the same idea is a filesystem: a hierarchy. Just as full filenames, such as `/home/me/dir/file.txt`, have segments, separated by `/`es, that we can classify as a filename, reached through a path of directories, from a root (or drive), a url also has segments, separated by `/`es, that lead to a resource through a particular path.
+
+	cgi.d's dispatcher represents the path as [WebObject]s and the resources as a particular method on the matched object. Similar to how a filesystem can have different drive letters or mount points, the cgi.d dispatcher lets you define original path segments leading to a particular root object for that prefix.
+
+	Web resources frequently are grouped by id in a path and here, we will again represent these as a path segment passed to an object.
+
+	class ChatRoom : ApiObject {
+		this(string id) {}
+	}
+
+	dispatcher!(
+		"/room/".serveApi!ChatRoom
+	);
+
+	Given that code, `/room/:id` represents a particular instance of the `ChatRoom` class. The requested id is passed to the constructor for you to create or fetch that instance, or to throw an exception if this is impossible.
+
+	After you have an instance, the rest of the url is used to refer to a specific resource (a method) on that object instance. Therefore, `GET /room/1/details` will first construct `new ChatRoom("1")` then look for the method matching `Cgi.RequestMethod.GET` and `UrlName("details")`. If this can be found, it will call that method.
+
+	There are three general types of methods: ones that return `void`, ones that return `ApiObject` instances, and ones that return anything else.
+
+	If you return `void`, the library assumes you are taking over responsibility for handling the request and leave the rest to you. If you do nothing else, it will return HTTP `204 No Content`, but if you call `cgi.write`, `cgi.setResponseStatus`, or most other methods, it will step aside and trust you know what you're doing.
+
+	If you return some subtype of `ApiObject`, it treats your method as a subresource that continues to consume the provided url in search of the final method. Think of this as being a subdirectory in the filesystem. Your method is treated like a factory function and thus follows the same rules as object constructors - if you take a `string`, it will consume a url path segment and pass that to you as the id of the subobject. Whether you take a string or not, the next segment off the url will be tested against the object you returned.
+
+	A factory function, like an object constructor, should not do anything except create the in-memory object and possibly set response headers, and/or throw a constructor. Remember, it can be called not just on POST, but also GET, OPTIONS, etc., so it needs to be compatible with all those idempotency rules.
+
+	If you return any other type of data, the dispatcher will do its best to fill in its arguments from the query string or request body, then call your method. The data you return will be passed to the `Presenter` for presentation to the client. This typically means it will be serialized into html or json.
++/
+
+version(on_adrs_computer)
+unittest {
+	static class A : WebObject {
+		this(Cgi cgi) {
+			cgi.header("X-Object-A: constructed");
+		}
+
+		int foo() { return 0; }
+
+		// implicitly GET
+		void test() {
+
+		}
+
+		@(Cgi.RequestMethod.OPTIONS)
+		void test(Cgi cgi) {
+			cgi.header("X-Method-Called: test");
+		}
+
+		void overloaded(Cgi cgi) {
+			cgi.header("X-Method-Called: overloaded GET");
+		}
+	}
+
+	static class B : WebObject {
+		this(Cgi cgi) {
+			cgi.header("X-Object-B: constructed");
+		}
+
+		int foo() { return 1; } // the top one actually shadows this one entirely given the dispatcher definition since it is first seen, first matched
+
+		@(Cgi.RequestMethod.POST)
+		void overloaded(Cgi cgi) {
+			cgi.header("X-Method-Called: overloaded POST");
+		}
+	}
+
+	static class C : WebObject {
+		@UrlName("")
+		string getid() { return this.id; }
+
+		string id;
+		this(string id) {
+			this.id = id;
+		}
+	}
+
+	static void handler(Cgi cgi) {
+		if(!cgi.dispatcher!(
+			"/".serveApi!A,
+			"/".serveApi!B,
+			"/need_string/".serveApi!C,
+		))
+			cgi.setResponseStatus("404 Not Found");
+	}
+
+	auto tester = new CgiTester(&handler);
+
+	// first rule is to construct the first object that matches any requestMethod, but don't call the method
+	{
+		auto r = tester.OPTIONS("/foo");
+		assert(r.headers["X-Object-A"] == "constructed");
+		assert("X-Object-B" !in r.headers); // it stops on the first hit
+		assert(r.responseText.length == 0); // and it never called the method
+	}
+
+	// second rule is if there is an OPTIONS explicit method on an object, it gets called preferentially *among methods on that object*
+	// if they are on separate objects, it still just takes the first one.
+	{
+		auto r = tester.OPTIONS("/test");
+		assert(r.headers["X-Object-A"] == "constructed");
+		assert(r.headers["X-Method-Called"] == "test");
+	}
+
+	// third rule is if it is a preflight CORS request with Access-Control-Request-Method, it will only match
+	// the method from that header unless there is an OPTIONS handler, which still gets preferential treatment
+	{
+		auto r = tester.OPTIONS("/test", ["--header", "Access-Control-Request-Method: GET"]);
+		assert(r.headers["X-Object-A"] == "constructed");
+		assert(r.headers["X-Method-Called"] == "test"); // still called that explicit options method!
+	}
+	{
+		auto r = tester.POST("/overloaded");
+		assert("X-Object-A" ! in r.headers); // class A not matched for POST
+		assert(r.headers["X-Object-B"] == "constructed"); // but it did match object B
+		assert(r.headers["X-Method-Called"] == "overloaded POST"); // and it does call that method
+	}
+	{
+		auto r = tester.GET("/overloaded");
+		assert(r.headers["X-Object-A"] == "constructed"); // GET matches class A
+		assert("X-Object-B" ! in r.headers); // class B not matched for POST
+		assert(r.headers["X-Method-Called"] == "overloaded GET"); // and it does call that method
+	}
+	{
+		auto r = tester.OPTIONS("/overloaded", ["--header", "Access-Control-Request-Method: POST"]);
+		assert("X-Object-A" ! in r.headers); // it skipped class A because it only has a GET handler, and thus did not match
+		assert(r.headers["X-Object-B"] == "constructed"); // but it did match object B
+		assert("X-Method-Called" !in r.headers); // but it did NOT actually call the method, since it is still an OPTIONS request
+	}
+
+	// objects with a string param to the constructor consume a section from the url and that should be supported by all these things
+	// FIXME: what about a "remainder of path" thing???? i think that's what like handleWith or something does but i don't even recall
+	{
+		assert(tester.GET("/need_string").code == 404); // doesn't match the prefix here, but if this were a sub-object it might call a factory function with a null id
+		assert(tester.GET("/need_string/").code == 404); // this will give it a blank id then try to call the null urlname function
+		assert(tester.GET("/need_string//").code == 200); // this will give it a blank id then try to call the empty urlname function
+
+		assert(tester.GET("/need_string/foo").code == 404); // since UrlName("") was there, as opposed to UrlName(null), there needs to be a trailing slash
+
+		auto r = tester.GET("/need_string/foo/");
+		assert(r.code == 200);
+		assert(r.responseText == `"foo"`); // json encoded id from the path segment
+	}
+}
+
+version(on_adrs_computer)
+unittest {
+	// test factory functions with and without arguments for consuming things
+	// and check the trailing slash behavior
+}
+
+/++
+	This can be called from a traditional handler or an object constructor in a dispatcher object. When called there, it will automatically apply to any request method.
+
+	It should NOT be called from a method in a dispatcher object though, because the preflight OPTIONS requests will not call methods.
+
+	Parameters:
+		cgi = the Cgi object representing this http connection
+
+		isOriginAllowed = a callback function to validate a requested origin. It should return `true` if you want to allow it, `false` otherwise. Might be as simple as `(origin) => origin == "https://yourthing.com"`.
+
+		allowMethods = list of additional HTTP methods to allow. Note that GET, POST, and HEAD are always allowed by spec, regardless of what you list here. See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Allow-Methods
+
+		allowHeaders = the list of http request headers to allow. Note that Content-Type must be listed here if you want to send anything other than normal urlencoded or formdata bodies, but is not necessary if you stick to what a standard html form can do. This is required if Access-Control-Request-Headers was present. See: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Allow-Headers
+
+		exposeHeaders = the list of additional response headers to expose to JavaScript. See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Expose-Headers
+
+		allowCredentials = whether the browser should include cookies, client certs, basic authorization headers, etc. like it would in a standard html form submission in this request. Note if you want to include a bearer token authorization header, you do NOT need this to be true, but you DO have to set "Authorization" in `allowHeaders`. See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Allow-Credentials
+
+	Returns:
+		true if it did anything
+
+	History:
+		Added December 4, 2026
++/
+bool applyCors(Cgi cgi, scope bool delegate(string origin) isOriginAllowed, scope string[] allowMethods = null, scope string[] allowHeaders = null, scope string[] exposeHeaders = null, bool allowCredentials = false, int maxAgeInSeconds = 5) {
+	// request should include Origin if it is CORS
+	// the request can also include `Access-Control-Request-Method` and `Access-Control-Request-Headers` in the preflight OPTIONS
+
+	// access control allow headers should be set on the main request, not just the OPTIONS
+	// including:
+
+	// Access-Control-Allow-Credentials
+	// Access-Control-Max-Age
+	// Access-Control-Allow-Headers
+	// Access-Control-Allow-Methods
+	// Access-Control-Allow-Origin
+	// Access-Control-Expose-Headers
+
+	// if you allow credentials you must not use * wildcards.
+
+	void addHeader(string name, scope string[] content) {
+		StackBuffer b;
+		b.add(name);
+		b.add(": ");
+		foreach(idx, item; content) {
+			if(idx)
+				b.add(",");
+			b.add(item);
+		}
+		cgi.header(b.get.idup);
+	}
+
+	if(isOriginAllowed(cgi.origin)) {
+		if(allowCredentials)
+			cgi.header("Access-Control-Allow-Credentials: true");
+		cgi.header("Access-Control-Max-Age: " ~ to!string(maxAgeInSeconds));
+		cgi.header("Access-Control-Allow-Origin: " ~ cgi.origin);
+		if(allowMethods.length)
+			addHeader("Access-Control-Allow-Methods", allowMethods);
+		if(allowHeaders.length)
+			addHeader("Access-Control-Allow-Headers", allowHeaders);
+		if(exposeHeaders.length)
+			addHeader("Access-Control-Expose-Headers", exposeHeaders);
+		cgi.header("Vary: Origin");
+	}
+
+	return false;
 }
 
 private string simpleHtmlEncode(string s) {
@@ -5699,8 +5979,7 @@ class ListeningConnectionManager {
 							if(c == EBADF || c == EFAULT || c == EINVAL || c == ENOTSOCK)
 								throw e; // the listener is apparently broken, we can't recover from these
 							if(c == EMFILE || c == ENFILE || c == ENOBUFS || c == ENOMEM)
-								throw e; // these are in theory recoverable, like waiting for other requests to complete so resources are freed, buT
-							// really it is just EINTR, EAGAIN, EWOULDBLOCK we can definitely recover from
+								throw e; // these are in theory recoverable, like waiting for other requests to complete so resources are freed, but really it is just EINTR, EAGAIN, EWOULDBLOCK we can definitely recover from
 						}
 						return;
 					}
@@ -6247,6 +6526,9 @@ class WebSocket : arsd.core.WebSocketBase {
 
 	override bool isDataPending(Duration timeout = 0.seconds) {
 		CgiSocket socket = cgi.idlol.source;
+
+		if(socket is null || socket.handle == INVALID_CGI_CONNECTION_HANDLE)
+			throw new Exception("using closed websocket");
 
 		auto check = new SocketSet();
 		check.add(socket);
@@ -7965,7 +8247,7 @@ void runAddonServer(EIS)(string localListenerName, EIS eis) if(is(EIS : EventIoS
 		}
 
 		if(bind(sock, cast(sockaddr*) &addr, addr.sizeof) == -1)
-			throw new Exception("bind " ~ to!string(errno));
+			throw new Exception("addon server bind " ~ to!string(errno));
 
 		if(listen(sock, 128) == -1)
 			throw new Exception("listen " ~ to!string(errno));
@@ -8302,7 +8584,7 @@ struct ApiMethodReturn {
 	string dClientName;
 }
 
-private interface ApiMethodMetadata {
+interface ApiMethodMetadata {
 	Cgi.RequestMethod requestMethod() const;
 	string dName() const;
 	string urlName() const;
@@ -8359,7 +8641,10 @@ private class ApiMethodMetadataFor(alias method) : ApiMethodMetadata {
 
 				p.dName = __traits(identifier, Params[idx .. idx + 1]);
 				p.typeName = param.stringof;
-				p.delivery = "body_or_url";
+				if(requestMethod == Cgi.RequestMethod.GET)
+					p.delivery = "query";
+				else
+					p.delivery = "body";
 				p.name = p.dName;
 				foreach(uda; __traits(getAttributes, Params[idx .. idx + 1])) {
 					static if(is(typeof(uda) == viaHeader)) {
@@ -8574,6 +8859,23 @@ private class ApiMetadata : DispatcherMetadata {
 				ret ~= "this._id ~ \"/" ~ endpoint.urlName ~ "\", ";
 			else
 				ret ~= "\"" ~ endpoint.urlName ~ "\", ";
+			// FIXME: i also want a prepackaged function to turn a json object into the url encoded thing too.
+			// FIXME: if it is a GET the body params should be sent as a url string
+/+
+                  url += "?";
+                  var sp = new URLSearchParams();
+                  for(var i in body) {
+                    if(Array.isArray(body[i])) {
+                      body[i].forEach(function(a) {
+                        sp.append(i, a)
+                      });
+                    } else {
+                      sp.append(i, body[i])
+                    }
+                  }
+                  url += sp.toString();
+
++/
 			string headerParams = "makeHeaderParams(";
 			string bodyParams = "makeBodyParams(";
 			foreach(idx, param; endpoint.clientParameters) {
@@ -8933,6 +9235,21 @@ class HttpCodeException : Exception {
 	+/
 	int httpCode() { return 500; }
 }
+
+/++
+	Throwing this will abort the request with a "403 Forbidden" error to the client.
+
+	History:
+		Added December 10, 2026.
++/
+class ForbiddenException : HttpCodeException {
+	this(string file = __FILE__, size_t line = __LINE__, Throwable next = null) {
+		super("Forbidden", file, line, next);
+	}
+
+	override int httpCode() { return 403; }
+}
+
 /++
 	You can throw this from an api handler to indicate a 404 response. This is done by the presentExceptionAsHtml function in the presenter.
 
@@ -10132,7 +10449,10 @@ html", true, true);
 	/// in the default presenter - allowing the function to have full low-level control over the
 	/// response.
 	void presentSuccessfulReturn(T : typeof(null), Meta)(Cgi cgi, T ret, Meta meta, string format) {
-		// nothing intentionally!
+		// if they didn't output anything, we will set the no content response instead of cgi.d's default 200 OK
+		if(cgi.responseStatus is null && !cgi.outputtedResponseData && !cgi.closed)
+			cgi.setResponseStatus("204 No Content");
+		// but otherwise, nothing intentionally!
 	}
 
 	/// Redirections are forwarded to [Cgi.setResponseLocation]
@@ -10808,18 +11128,18 @@ auto serveApi(T)(string urlPrefix) {
 }
 
 private string nextPieceFromSlash(ref string remainingUrl) {
-	if(remainingUrl.length == 0)
-		return remainingUrl;
+	if(remainingUrl.length == 0) {
+		auto ident = remainingUrl;
+		remainingUrl = null;
+		return ident;
+	}
 	int slash = 0;
-	while(slash < remainingUrl.length && remainingUrl[slash] != '/') // && remainingUrl[slash] != '.')
+	while(slash < remainingUrl.length && remainingUrl[slash] != '/')
 		slash++;
 
 	// I am specifically passing `null` to differentiate it vs empty string
 	// so in your ctor, `items` means new T(null) and `items/` means new T("")
 	auto ident = remainingUrl.length == 0 ? null : remainingUrl[0 .. slash];
-	// so if it is the last item, the dot can be used to load an alternative view
-	// otherwise tho the dot is considered part of the identifier
-	// FIXME
 
 	// again notice "" vs null here!
 	if(slash == remainingUrl.length)
@@ -10830,12 +11150,132 @@ private string nextPieceFromSlash(ref string remainingUrl) {
 	return ident;
 }
 
+unittest {
+	string url = "/foo/bar";
+	assert(nextPieceFromSlash(url) == "");
+	assert(nextPieceFromSlash(url) == "foo");
+	assert(nextPieceFromSlash(url) == "bar");
+	assert(nextPieceFromSlash(url) is null);
+	assert(nextPieceFromSlash(url) is null);
+	assert(url is null);
+
+	// same as the above, but instead of foo and bar we get empty strings there too
+	url = "//";
+	assert(nextPieceFromSlash(url) == "");
+	assert(nextPieceFromSlash(url) == "");
+	assert(nextPieceFromSlash(url) == "");
+	assert(nextPieceFromSlash(url) is null);
+	assert(nextPieceFromSlash(url) is null);
+}
+
 /++
 	UDA used to indicate to the [dispatcher] that a trailing slash should always be added to or removed from the url. It will do it as a redirect header as-needed.
 +/
 enum AddTrailingSlash;
 /// ditto
 enum RemoveTrailingSlash;
+
+private bool needsSubresourceId(T)() {
+	static if(is(typeof(T.__ctor) P == __parameters)) {
+		foreach(pidx, param; P) {
+			static if(is(param == string)) {
+				bool special;
+				foreach(attr; __traits(getAttributes, P[pidx .. pidx + 1])) {
+					special = true;
+				}
+				if(!special)
+					return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+// also see mustNotBeSetFromWebParams
+private template populateFactoryOrConstructorArgs(alias ctor, Presenter, P2...) {
+	static if(is(typeof(ctor) P == __parameters))
+	void populateFactoryOrConstructorArgs(Cgi cgi, Presenter presenter, scope string delegate() subresourceId, ref typeof(P2) params) {
+		foreach(pidx, param; P) {
+			static if(is(param : Cgi)) {
+				static assert(!is(param == immutable));
+				cast() params[pidx] = cgi;
+			} else static if(is(param == typeof(presenter))) {
+				cast() param[pidx] = presenter;
+			} else static if(is(param == Session!D, D)) {
+				static assert(!is(param == immutable));
+				cast() params[pidx] = cgi.getSessionObject!D();
+			} else {
+				static if(hasIfCalledFromWeb!(__traits(getAttributes, P[pidx .. pidx + 1]))) {
+					foreach(uda; __traits(getAttributes, P[pidx .. pidx + 1])) {
+						static if(is(uda == ifCalledFromWeb!func, alias func)) {
+							static if(is(typeof(func(cgi))))
+								params[pidx] = func(cgi);
+							else
+								params[pidx] = func();
+						}
+					}
+				} else {
+					static if(__traits(compiles, { params[pidx] = param.getAutomaticallyForCgi(cgi); } )) {
+						params[pidx] = param.getAutomaticallyForCgi(cgi);
+					} else static if(is(param == string)) {
+						bool special = false;
+						string headerName = null;
+						foreach(attr; __traits(getAttributes, P[pidx .. pidx + 1])) {
+							static if(is(typeof(attr) == viaHeader)) {
+								special = true;
+								headerName = attr.headerName;
+							}
+						}
+						if(special) {
+							if(headerName in cgi.requestHeaders)
+								params[pidx] = cgi.requestHeaders[headerName];
+							else
+								{} // FIXME: default?
+						} else {
+							auto ident = subresourceId();
+							if(ident is null) {
+								/+
+								// trailing slash mandated on subresources
+								cgi.setResponseLocation(cgi.pathInfo ~ "/");
+								return true;
+								+/
+							}
+							params[pidx] = ident;
+						}
+					} else static assert(0, "illegal type for subresource " ~ param.stringof);
+				}
+			}
+		}
+	}
+}
+
+unittest {
+	alias Presenter = typeof(null);
+	static int func() {
+		return 55;
+	}
+	static class A : WebObject {
+		// various types are generally restricted from constructor/factory functions
+		// unless they are marked with the ifCalledFromWeb function to inject them
+		this(@ifCalledFromWeb!func int a) {
+			assert(a == 55);
+		}
+	}
+	A a = apiObjectFactory!(A, Presenter)(null, null, null, null);
+	assert(a !is null);
+}
+
+private T apiObjectFactory(T, Presenter)(Cgi cgi, Presenter presenter, string remainingUrl, string subresourceId) {
+	static if(is(typeof(T.__ctor) P == __parameters)) {
+		P params;
+		populateFactoryOrConstructorArgs!(T.__ctor, Presenter, P)(cgi, presenter, () { return subresourceId; }, params);
+
+		return new T(params);
+	} else {
+		return new T();
+	}
+}
 
 private auto serveApiInternal(T)(string urlPrefix) {
 
@@ -10845,65 +11285,39 @@ private auto serveApiInternal(T)(string urlPrefix) {
 	static bool internalHandler(Presenter)(string urlPrefix, Cgi cgi, Presenter presenter, immutable void* details) {
 		string remainingUrl = cgi.pathInfo[urlPrefix.length .. $];
 
+
+		static immutable Cgi.RequestMethod[] toAttemptForOptions = [
+			Cgi.RequestMethod.OPTIONS,
+			Cgi.RequestMethod.GET,
+			Cgi.RequestMethod.POST,
+			Cgi.RequestMethod.DELETE,
+			Cgi.RequestMethod.PATCH,
+			Cgi.RequestMethod.PUT,
+			// QUERY and HEAD are integrated with GET here and the others should not even be offered
+		];
+
+		//bool[toAttemptForOptions.length] optionsHits = false;
+		int optionsAttemptPosition = 0;
+
+		Cgi.RequestMethod effectiveRequestMethod;
+		if(cgi.requestMethod == Cgi.RequestMethod.QUERY || cgi.requestMethod == Cgi.RequestMethod.HEAD)
+			effectiveRequestMethod = Cgi.RequestMethod.GET;
+		else
+			effectiveRequestMethod = cgi.requestMethod;
+
+		options_loop:
+		if(cgi.requestMethod == Cgi.RequestMethod.OPTIONS) {
+			effectiveRequestMethod = toAttemptForOptions[optionsAttemptPosition];
+		}
+
+		// gotta extract the resource id first, if there is going to be one, or else the method match later won't work
+		// since the lazy factory would otherwise mutate remainingUrl late (nextPieceFromSlash takes it as ref)
+		string subresourceId = needsSubresourceId!T ? nextPieceFromSlash(remainingUrl) : null;
+
+		bool hit;
+
 		try {
-			// see duplicated code below by searching subresource_ctor
-			// also see mustNotBeSetFromWebParams
-
-			static if(is(typeof(T.__ctor) P == __parameters)) {
-				P params;
-
-				foreach(pidx, param; P) {
-					static if(is(param : Cgi)) {
-						static assert(!is(param == immutable));
-						cast() params[pidx] = cgi;
-					} else static if(is(param == Session!D, D)) {
-						static assert(!is(param == immutable));
-						cast() params[pidx] = cgi.getSessionObject!D();
-
-					} else {
-						static if(hasIfCalledFromWeb!(__traits(getAttributes, P[pidx .. pidx + 1]))) {
-							foreach(uda; __traits(getAttributes, P[pidx .. pidx + 1])) {
-								static if(is(uda == ifCalledFromWeb!func, alias func)) {
-									static if(is(typeof(func(cgi))))
-										params[pidx] = func(cgi);
-									else
-										params[pidx] = func();
-								}
-							}
-						} else {
-							static if(__traits(compiles, { params[pidx] = param.getAutomaticallyForCgi(cgi); } )) {
-								params[pidx] = param.getAutomaticallyForCgi(cgi);
-							} else static if(is(param == string)) {
-								bool special = false;
-								string headerName = null;
-								foreach(attr; __traits(getAttributes, P[pidx .. pidx + 1])) {
-									static if(is(typeof(attr) == viaHeader)) {
-										special = true;
-										headerName = attr.headerName;
-									}
-								}
-								if(special) {
-									if(headerName in cgi.requestHeaders)
-										params[pidx] = cgi.requestHeaders[headerName];
-									else
-										{} // FIXME: default?
-								} else {
-									auto ident = nextPieceFromSlash(remainingUrl);
-									params[pidx] = ident;
-								}
-							} else static assert(0, "illegal type for subresource " ~ param.stringof);
-						}
-					}
-				}
-
-				auto obj = new T(params);
-			} else {
-				auto obj = new T();
-			}
-			if(cgi.closed)
-				return true;
-
-			return internalHandlerWithObject(obj, remainingUrl, cgi, presenter);
+			hit = internalHandlerWithObject!T(effectiveRequestMethod, arsd.core.toDelegate(&apiObjectFactory!(T, Presenter)), subresourceId, remainingUrl, cgi, presenter);
 		} catch(Throwable t) {
 			if(cgi.closed)
 				throw t;
@@ -10915,10 +11329,156 @@ private auto serveApiInternal(T)(string urlPrefix) {
 			return true;
 		}
 
-		assert(0);
+		if(cgi.requestMethod == Cgi.RequestMethod.OPTIONS) {
+			// this whole thing is about trying to automatically determine what the options are
+			// but i don't think that is really necessary, and actually running the constructors provides
+			// value in stuff like doing auth checks too, which gets awkward if it tries to test all the possibilities;
+			// the ctors may be run multiple times. so im going with basically just leaving OPTIONS as calling constructors
+			// but nothing else UNLESS there is an *explicit* OPTIONS handler on that path. It will not 404 however if ANYTHING
+			// matches on the path.
+
+			// optionsHits[optionsAttemptPosition] = hit;
+			optionsAttemptPosition++;
+			if(optionsAttemptPosition == toAttemptForOptions.length) {
+				// haven't found a hit yet, so there must not be one, do normal 404 processing (or try the next object)
+				return false;
+			} else {
+				// we will return on the first hit...
+				if(hit) {
+					// https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS
+					// peek behind the curtain to see if they set something already
+					if(cgi.responseStatus is null) {
+						cgi.setResponseStatus("204 No Content");
+						cgi.write("", true);
+					}
+
+					return true;
+				} else {
+					goto options_loop;
+				}
+			}
+		}
+
+		return hit;
 	}
 
-	static bool internalHandlerWithObject(T, Presenter)(T obj, string remainingUrl, Cgi cgi, Presenter presenter) {
+	static bool apiObjectMethodCaller(T, string methodName, size_t overloadIdx, Presenter, ParentObjectFactory)(Cgi.RequestMethod effectiveRequestMethod, string remainingUrl, string subresourceId, Cgi cgi, ParentObjectFactory objFactory, Presenter presenter) {
+		alias overload = __traits(getOverloads, T, methodName)[overloadIdx];
+
+		static if(is(typeof(overload) P == __parameters))
+		static if(is(typeof(overload) R == return)) {
+			static if(is(R : WebObject)) {
+				// if it returns a WebObject, it is considered a subresource. That means the url is dispatched like the ctor above in the apiObjectFactory.
+
+				// the only argument it is allowed to take, outside of cgi, session, and set up thingies, is a single string
+
+				// subresource_ctor
+
+				EnsureSubresourceRegistration!(T, urlify(methodName), R)();
+
+				P params;
+
+				populateFactoryOrConstructorArgs!(overload, Presenter, P)(cgi, presenter, () { return nextPieceFromSlash(remainingUrl); }, params);
+
+				R factory(Cgi cgi, Presenter presenter, string remainingUrl, string subresourceId) {
+					T obj = objFactory(cgi, presenter, remainingUrl, subresourceId);
+					if(obj is null || cgi.closed)
+						return null;
+					// yes, i need to spell out R and P here or else it will just give me the address of the first overload, not the specific overload im requesting
+					scope R delegate(P) overloadDg = &(__traits(getOverloads, obj, methodName)[overloadIdx]);
+					return overloadDg(params);
+				}
+				return internalHandlerWithObject!(R, Presenter)(effectiveRequestMethod, &factory, subresourceId, remainingUrl, cgi, presenter);
+			} else {
+				// 404 it if any url left - not a subresource means we don't get to play with that!
+				if(remainingUrl.length) {
+					return false;
+				}
+
+				bool automaticForm;
+
+				foreach(attr; __traits(getAttributes, overload))
+					static if(is(attr == AddTrailingSlash)) {
+						if(remainingUrl is null) {
+							cgi.setResponseLocation(cgi.pathInfo ~ "/");
+							return true;
+						}
+					} else static if(is(attr == RemoveTrailingSlash)) {
+						if(remainingUrl !is null) {
+							cgi.setResponseLocation(cgi.pathInfo[0 .. lastIndexOf(cgi.pathInfo, "/")]);
+							return true;
+						}
+
+					} else static if(__traits(isSame, AutomaticForm, attr)) {
+						automaticForm = true;
+					}
+
+				auto format = presenter.desiredFormat(cgi, defaultFormat!overload());
+				auto wantsFormFormat = format.startsWith("form-");
+
+				if(cgi.requestMethod == Cgi.RequestMethod.OPTIONS) {
+					if(effectiveRequestMethod == Cgi.RequestMethod.OPTIONS) {
+						// if we actually got a hit on an OPTIONS handler, we DO want to call it, and thus do NOT return early
+
+						// thus this space is intentionally left blank
+					} else {
+						// but otherwise, on an OPTIONS request, we do NOT want to actually all the method, just construct the
+						// object that contains it (and hopefully that is the object we care about), which was done by the factory
+						// just now, so we can just return true, signaling we handled it to the caller but doing nothing more.
+
+						auto requestedCorsMethod = cgi.requestHeaders.get("access-control-request-method", null);
+						if(requestedCorsMethod !is null) {
+							// if there was a specific method requested, we want to match that one specifically
+							// so we construct the right object
+							if(requestedCorsMethod.toUpper == to!string(effectiveRequestMethod)) {
+								T obj = objFactory(cgi, presenter, remainingUrl, subresourceId);
+								return true;
+							} else {
+								return false;
+							}
+						} else {
+							// otherwise, just take the first hit we get
+							T obj = objFactory(cgi, presenter, remainingUrl, subresourceId);
+							return true;
+						}
+						assert(0);
+					}
+				}
+
+				T obj = objFactory(cgi, presenter, remainingUrl, subresourceId);
+				if(obj is null || cgi.closed)
+					return true;
+
+				// yes, i need to spell out R and P here or else it will just give me the address of the first overload, not the specific overload im requesting
+				scope R delegate(P) overloadDg = &(__traits(getOverloads, obj, methodName)[overloadIdx]);
+
+				if(wantsFormFormat || (automaticForm && cgi.requestMethod == Cgi.RequestMethod.GET)) {
+					// Should I still show the form on a json thing? idk...
+					auto ret = presenter.createAutomaticFormForFunction!(overload)(overloadDg);
+					presenter.presentSuccessfulReturn(cgi, ret, presenter.methodMeta!(overload), wantsFormFormat ? format["form_".length .. $] : "html");
+					return true;
+				}
+
+				if(!cgi.closed)
+				try {
+					// a void return (or typeof(null) lol) means you, the user, is doing it yourself. Gives full control.
+					auto ret = callFromCgi!(overload)(overloadDg, cgi);
+					presenter.presentSuccessfulReturn(cgi, ret, presenter.methodMeta!overload, format);
+				} catch(Throwable t) {
+					// presenter.presentExceptionAsHtml!(__traits(getOverloads, obj, methodName)[idx])(cgi, t, &(__traits(getOverloads, obj, methodName)[idx]));
+					presenter.presentExceptionalReturn(cgi, t, presenter.methodMeta!overload, format);
+				}
+				return true;
+			//}}
+
+			//cgi.header("Accept: POST"); // FIXME list the real thing
+			//cgi.setResponseStatus("405 Method Not Allowed"); // again, not exactly, but sort of. no overload matched our args, almost certainly due to http verb filtering.
+			//return true;
+			}
+		}
+	}
+
+	static bool internalHandlerWithObject(T, Presenter)(Cgi.RequestMethod effectiveRequestMethod, scope T delegate(Cgi cgi, Presenter presenter, string remainingUrl, string subresourceId) objFactory, string subresourceId, string remainingUrl, Cgi cgi, Presenter presenter) {
 		/+
 			Overload rules:
 				Any unique combination of HTTP verb and url path can be dispatched to function overloads
@@ -10939,233 +11499,50 @@ private auto serveApiInternal(T)(string urlPrefix) {
 		if(methodNameFromUrl is null)
 			methodNameFromUrl = "__null";
 
-		Cgi.RequestMethod effectiveRequestMethod;
-		if(cgi.requestMethod == Cgi.RequestMethod.QUERY || cgi.requestMethod == Cgi.RequestMethod.HEAD)
-			effectiveRequestMethod = Cgi.RequestMethod.GET;
-		else
-			effectiveRequestMethod = cgi.requestMethod;
-
 		string hack = to!string(effectiveRequestMethod) ~ " " ~ methodNameFromUrl;
 
 		if(remainingUrl.length)
 			hack ~= "/";
 
-		if(cgi.requestMethod == Cgi.RequestMethod.OPTIONS) {
-			// FIXME: what do i do for OPTIONS? it should be able to 404 etc too
-			cgi.setResponseStatus("204 No Content");
-			// cgi.setResponseHeader(); // FIXME: allowed methods, headers, origin, etc off the metadata or something.
-			cgi.write("", true);
-			return true;
-		}
-
-		switch(hack) {
+		bool hit = false;
+		sw: switch(hack) {
 			foreach(methodName; __traits(derivedMembers, T))
 			static if(methodName != "__ctor")
 			foreach(idx, overload; __traits(getOverloads, T, methodName)) {
-			static if(is(typeof(overload) P == __parameters))
-			static if(is(typeof(overload) R == return))
-			static if(__traits(getProtection, overload) == "public" || __traits(getProtection, overload) == "export")
-			{
-			static foreach(urlNameForMethod; urlNamesForMethod!(overload, urlify(methodName)))
-			case urlNameForMethod:
-
-				static if(is(R : WebObject)) {
-					// if it returns a WebObject, it is considered a subresource. That means the url is dispatched like the ctor above.
-
-					// the only argument it is allowed to take, outside of cgi, session, and set up thingies, is a single string
-
-					// subresource_ctor
-					// also see mustNotBeSetFromWebParams
-
-					EnsureSubresourceRegistration!(T, urlify(methodName), R)();
-
-
-					P params;
-
-					string ident;
-
-					foreach(pidx, param; P) {
-						static if(is(param : Cgi)) {
-							static assert(!is(param == immutable));
-							cast() params[pidx] = cgi;
-						} else static if(is(param == typeof(presenter))) {
-							cast() param[pidx] = presenter;
-						} else static if(is(param == Session!D, D)) {
-							static assert(!is(param == immutable));
-							cast() params[pidx] = cgi.getSessionObject!D();
-						} else {
-							static if(hasIfCalledFromWeb!(__traits(getAttributes, P[pidx .. pidx + 1]))) {
-								foreach(uda; __traits(getAttributes, P[pidx .. pidx + 1])) {
-									static if(is(uda == ifCalledFromWeb!func, alias func)) {
-										static if(is(typeof(func(cgi))))
-											params[pidx] = func(cgi);
-										else
-											params[pidx] = func();
-									}
-								}
-							} else {
-
-								static if(__traits(compiles, { params[pidx] = param.getAutomaticallyForCgi(cgi); } )) {
-									params[pidx] = param.getAutomaticallyForCgi(cgi);
-								} else static if(is(param == string)) {
-									// FIXME: viaHeader here too
-									ident = nextPieceFromSlash(remainingUrl);
-									if(ident is null) {
-										// trailing slash mandated on subresources
-										cgi.setResponseLocation(cgi.pathInfo ~ "/");
-										return true;
-									} else {
-										params[pidx] = ident;
-									}
-								} else static assert(0, "illegal type for subresource " ~ param.stringof);
-							}
-						}
-					}
-
-					auto nobj = (__traits(getOverloads, obj, methodName)[idx])(ident);
-					return internalHandlerWithObject!(typeof(nobj), Presenter)(nobj, remainingUrl, cgi, presenter);
-				} else {
-					// 404 it if any url left - not a subresource means we don't get to play with that!
-					if(remainingUrl.length)
-						return false;
-
-					bool automaticForm;
-
-					foreach(attr; __traits(getAttributes, overload))
-						static if(is(attr == AddTrailingSlash)) {
-							if(remainingUrl is null) {
-								cgi.setResponseLocation(cgi.pathInfo ~ "/");
-								return true;
-							}
-						} else static if(is(attr == RemoveTrailingSlash)) {
-							if(remainingUrl !is null) {
-								cgi.setResponseLocation(cgi.pathInfo[0 .. lastIndexOf(cgi.pathInfo, "/")]);
-								return true;
-							}
-
-						} else static if(__traits(isSame, AutomaticForm, attr)) {
-							automaticForm = true;
-						}
-
-				/+
-				int zeroArgOverload = -1;
-				int overloadCount = cast(int) __traits(getOverloads, T, methodName).length;
-				bool calledWithZeroArgs = true;
-				foreach(k, v; cgi.get)
-					if(k != "format") {
-						calledWithZeroArgs = false;
-						break;
-					}
-				foreach(k, v; cgi.post)
-					if(k != "format") {
-						calledWithZeroArgs = false;
-						break;
-					}
-
-				// first, we need to go through and see if there is an empty one, since that
-				// changes inside. But otherwise, all the stuff I care about can be done via
-				// simple looping (other improper overloads might be flagged for runtime semantic check)
-				//
-				// an argument of type Cgi is ignored for these purposes
-				static foreach(idx, overload; __traits(getOverloads, T, methodName)) {{
-					static if(is(typeof(overload) P == __parameters))
-						static if(P.length == 0)
-							zeroArgOverload = cast(int) idx;
-						else static if(P.length == 1 && is(P[0] : Cgi))
-							zeroArgOverload = cast(int) idx;
-				}}
-				// FIXME: static assert if there are multiple non-zero-arg overloads usable with a single http method.
-				bool overloadHasBeenCalled = false;
-				static foreach(idx, overload; __traits(getOverloads, T, methodName)) {{
-					bool callFunction = true;
-					// there is a zero arg overload and this is NOT it, and we have zero args - don't call this
-					if(overloadCount > 1 && zeroArgOverload != -1 && idx != zeroArgOverload && calledWithZeroArgs)
-						callFunction = false;
-					// if this is the zero-arg overload, obviously it cannot be called if we got any args.
-					if(overloadCount > 1 && idx == zeroArgOverload && !calledWithZeroArgs)
-						callFunction = false;
-
-					// FIXME: so if you just add ?foo it will give the error below even when. this might not be a great idea.
-
-					bool hadAnyMethodRestrictions = false;
-					bool foundAcceptableMethod = false;
-					foreach(attr; __traits(getAttributes, overload)) {
-						static if(is(typeof(attr) == Cgi.RequestMethod)) {
-							hadAnyMethodRestrictions = true;
-							if(attr == cgi.requestMethod)
-								foundAcceptableMethod = true;
-						}
-					}
-
-					if(hadAnyMethodRestrictions && !foundAcceptableMethod)
-						callFunction = false;
-
-					/+
-						The overloads we really want to allow are the sane ones
-						from the web perspective. Which is likely on HTTP verbs,
-						for the most part, but might also be potentially based on
-						some args vs zero args, or on argument names. Can't really
-						do argument types very reliable through the web though; those
-						should probably be different URLs.
-
-						Even names I feel is better done inside the function, so I'm not
-						going to support that here. But the HTTP verbs and zero vs some
-						args makes sense - it lets you define custom forms pretty easily.
-
-						Moreover, I'm of the opinion that empty overload really only makes
-						sense on GET for this case. On a POST, it is just a missing argument
-						exception and that should be handled by the presenter. But meh, I'll
-						let the user define that, D only allows one empty arg thing anyway
-						so the method UDAs are irrelevant.
-					+/
-					if(callFunction)
-				+/
-
-					auto format = presenter.desiredFormat(cgi, defaultFormat!overload());
-					auto wantsFormFormat = format.startsWith("form-");
-
-					if(wantsFormFormat || (automaticForm && cgi.requestMethod == Cgi.RequestMethod.GET)) {
-						// Should I still show the form on a json thing? idk...
-						auto ret = presenter.createAutomaticFormForFunction!((__traits(getOverloads, obj, methodName)[idx]))(&(__traits(getOverloads, obj, methodName)[idx]));
-						presenter.presentSuccessfulReturn(cgi, ret, presenter.methodMeta!(__traits(getOverloads, obj, methodName)[idx]), wantsFormFormat ? format["form_".length .. $] : "html");
-						return true;
-					}
-
-					if(!cgi.closed)
-					try {
-						// a void return (or typeof(null) lol) means you, the user, is doing it yourself. Gives full control.
-						auto ret = callFromCgi!(__traits(getOverloads, obj, methodName)[idx])(&(__traits(getOverloads, obj, methodName)[idx]), cgi);
-						presenter.presentSuccessfulReturn(cgi, ret, presenter.methodMeta!(__traits(getOverloads, obj, methodName)[idx]), format);
-					} catch(Throwable t) {
-						// presenter.presentExceptionAsHtml!(__traits(getOverloads, obj, methodName)[idx])(cgi, t, &(__traits(getOverloads, obj, methodName)[idx]));
-						presenter.presentExceptionalReturn(cgi, t, presenter.methodMeta!(__traits(getOverloads, obj, methodName)[idx]), format);
-					}
-					return true;
-				//}}
-
-				//cgi.header("Accept: POST"); // FIXME list the real thing
-				//cgi.setResponseStatus("405 Method Not Allowed"); // again, not exactly, but sort of. no overload matched our args, almost certainly due to http verb filtering.
-				//return true;
+				static if(is(typeof(overload) P == __parameters))
+				static if(is(typeof(overload) R == return))
+				static if(__traits(getProtection, overload) == "public" || __traits(getProtection, overload) == "export")
+				static foreach(urlNameForMethod; urlNamesForMethod!(overload, urlify(methodName))) {
+				case urlNameForMethod:
+					hit = apiObjectMethodCaller!(T, methodName, idx)(effectiveRequestMethod, remainingUrl, subresourceId, cgi, objFactory, presenter);
+					break sw;
 				}
 			}
-			}
 			case "GET script.js":
-				presenter.serveScriptJs(cgi);
-				return true;
+				if(cgi.requestMethod != Cgi.RequestMethod.OPTIONS)
+					presenter.serveScriptJs(cgi);
+				hit = true;
+				break sw;
 			case "GET script.js.map":
-				presenter.serveScriptJsMap(cgi);
-				return true;
+				if(cgi.requestMethod != Cgi.RequestMethod.OPTIONS)
+					presenter.serveScriptJsMap(cgi);
+				hit = true;
+				break sw;
 			case "GET style.css":
-				presenter.serveStyleCss(cgi);
-				return true;
+				if(cgi.requestMethod != Cgi.RequestMethod.OPTIONS)
+					presenter.serveStyleCss(cgi);
+				hit = true;
+				break sw;
 			case "GET style.css.map":
-				presenter.serveStyleCssMap(cgi);
-				return true;
+				if(cgi.requestMethod != Cgi.RequestMethod.OPTIONS)
+					presenter.serveStyleCssMap(cgi);
+				hit = true;
+				break sw;
 			default:
-				return false;
+				hit = false;
 		}
 
-		assert(0);
+		return hit;
 	}
 	return DispatcherDefinition!(internalHandler, typeof(null), apiMetadataFactory!T)(urlPrefix, false, null);
 }
@@ -11233,8 +11610,6 @@ template urlNamesForMethod(alias method, string default_) {
 					assert(0, "Explicit HEAD handlers will never be called; it calls the GET handler instead and discards the returned body.");
 				if(verb == Cgi.RequestMethod.QUERY)
 					assert(0, "Explicit QUERY handlers will never be called; it calls the GET handler instead using the passed body variables.");
-				if(verb == Cgi.RequestMethod.OPTIONS)
-					assert(0, "Explicit OPTIONS handlers will never be called; it serves this implicitly through metadata, but it will call your object constructor still.");
 				if(foundVerb)
 					assert(0, "Multiple http verbs on one function is not currently supported");
 				foundVerb = true;
@@ -11267,7 +11642,6 @@ template urlNamesForMethod(alias method, string default_) {
 					// handled as special cases at the dispatch site
 					//ret ~= "QUERY " ~ def;
 					//ret ~= "HEAD " ~ def;
-					//ret ~= "OPTIONS " ~ def;
 				} else {
 					ret ~= to!string(verb) ~ " " ~ def;
 					// handled as special cases at the dispatch site
@@ -11276,7 +11650,6 @@ template urlNamesForMethod(alias method, string default_) {
 						ret ~= "QUERY " ~ def;
 						ret ~= "HEAD " ~ def;
 					}
-					ret ~= "OPTIONS " ~ def;
 					+/
 				}
 			}

@@ -497,6 +497,16 @@ struct PooledConnection(ConnectionPoolType) {
 			return new QueryResult!queryMetadata(dli.db.queryImpl(asSql, variantsFromInterpolatedArgs(args)));
 		}
 	}
+
+	/++
+		Runs the given delegate inside a database transaction. If the delegate throws an exception, the transaction is rolled back, and if it completes without throwing, the transaction is committed.
+
+		History:
+			Added December 11, 2026
+	+/
+	void withTransaction(scope void delegate() dg) {
+		return dli.db.withTransaction(dg);
+	}
 }
 
 /++
@@ -918,6 +928,14 @@ class ConnectionPool(alias connectionFactory) : ConnectionPoolBase {
 
 		return PooledConnection!(unsharedThis)(toUse, cast(unsharedThis) this);
 	}
+
+	/++
+		Convenience alias for the type of the connection returned by [get]. Note this type is non-copyable, so if you want to use it as a function parameter, use `ref` (perhaps with `scope`). Be sure not to store or escape the reference beyond the function's lifetime.
+
+		History:
+			Added December 11, 2026
+	+/
+	public alias T = PooledConnection!(unsharedThis);
 }
 
 /++

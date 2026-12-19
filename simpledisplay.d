@@ -1848,6 +1848,9 @@ TrueColorImage trueColorImageFromNativeHandle(PaintingHandle handle, int width =
 
 		auto image = XGetImage(display, handle, x, y, width, height, (cast(c_ulong) ~0) /*AllPlanes*/, ImageFormat.ZPixmap);
 
+		if(image is null)
+			throw new Exception("XGetImage failed");
+
 		// https://github.com/adamdruppe/arsd/issues/98
 
 		auto i = new Image(image);
@@ -1856,6 +1859,8 @@ TrueColorImage trueColorImageFromNativeHandle(PaintingHandle handle, int width =
 		XDestroyImage(image);
 	} else version(Windows) {
 		auto hdc = GetDC(handle);
+		if(hdc is null)
+			throw new WindowsApiException("GetDC", GetLastError());
 		scope(exit) ReleaseDC(handle, hdc);
 
 		if(width == 0 || height == 0) {
@@ -1870,8 +1875,11 @@ TrueColorImage trueColorImageFromNativeHandle(PaintingHandle handle, int width =
 
 		auto i = new Image(width, height);
 		HDC hdcMem = CreateCompatibleDC(hdc);
+		if(hdcMem is null)
+			throw new WindowsApiException("CreateCompatibleDC", GetLastError());
 		HBITMAP hbmOld = SelectObject(hdcMem, i.handle);
-		BitBlt(hdcMem, x, y, width, height, hdc, 0, 0, SRCCOPY);
+		if(!BitBlt(hdcMem, 0, 0, width, height, hdc, x, y, SRCCOPY))
+			throw new WindowsApiException("BitBlt", GetLastError());
 		SelectObject(hdcMem, hbmOld);
 		DeleteDC(hdcMem);
 
@@ -3879,7 +3887,7 @@ private:
 
 	// wake up event processor
 	static bool eventWakeUp () {
-		arsd.core.getThisThreadEventLoop(arsd.core.EventLoopType.Ui).wake();
+		arsd.core.wakeUiThread();
 		return true;
 		/+
 		version(OSXCocoa) {

@@ -1978,6 +1978,42 @@ bool canNestElementsInHtml(string parentTagName, string childTagName) {
 	}
 }
 
+Element elementFromIes(Args...)(arsd.core.InterpolationHeader head, Args args, arsd.core.InterpolationFooter foot) {
+	string html;
+
+	import arsd.core;
+	foreach(arg; args) {
+		static if(is(typeof(arg) == InterpolationHeader))
+			{}
+		else
+		static if(is(typeof(arg) == InterpolationFooter))
+			{}
+		else
+		static if(is(typeof(arg) == InterpolatedLiteral!h, string h))
+			html ~= h;
+		else
+		static if(is(typeof(arg) == InterpolatedExpression!code, string code))
+			{}
+		else
+		static if(is(typeof(arg) : iraw))
+			html ~= arg.s;
+		else
+		// FIXME: what if we are inside a <script> ? or an attribute etc
+		static if(is(typeof(arg) : Html))
+			html ~= arg.source;
+		else
+		static if(is(typeof(arg) : Element))
+			html ~= arg.toString();
+		else
+			html ~= htmlEntitiesEncode(toStringInternal(arg));
+	}
+
+	auto root = Element.make("root");
+	root.innerHTML(html, true /* strict mode */);
+	return root.querySelector(" > *");
+
+}
+
 interface DomParent {
 	inout(Document) asDocument() inout;
 	inout(Element) asElement() inout;
@@ -2714,38 +2750,18 @@ class Element : DomParent {
 		FIXME: allow a DocumentFragment in some cases
 	+/
 	static Element make(Args...)(arsd.core.InterpolationHeader head, Args args, arsd.core.InterpolationFooter foot) {
-		string html;
-
-		import arsd.core;
-		foreach(arg; args) {
-			static if(is(typeof(arg) == InterpolationHeader))
-				{}
-			else
-			static if(is(typeof(arg) == InterpolationFooter))
-				{}
-			else
-			static if(is(typeof(arg) == InterpolatedLiteral!h, string h))
-				html ~= h;
-			else
-			static if(is(typeof(arg) == InterpolatedExpression!code, string code))
-				{}
-			else
-			static if(is(typeof(arg) : iraw))
-				html ~= arg.s;
-			else
-			// FIXME: what if we are inside a <script> ? or an attribute etc
-			static if(is(typeof(arg) : Html))
-				html ~= arg.source;
-			else
-			static if(is(typeof(arg) : Element))
-				html ~= arg.toString();
-			else
-				html ~= htmlEntitiesEncode(toStringInternal(arg));
+		static string ctfeChecker() {
+			try {
+				import arsd.core;
+				elementFromIes(InterpolationHeader(), Args.init, InterpolationFooter());
+				return null;
+			} catch(Exception e) {
+				return e.msg;
+			}
 		}
-
-		auto root = Element.make("root");
-		root.innerHTML(html, true /* strict mode */);
-		return root.querySelector(" > *");
+		enum error = ctfeChecker();
+		static assert(error is null, error);
+		return elementFromIes(head, args, foot);
 	}
 
 	/// Generally, you don't want to call this yourself - use Element.make or document.createElement instead.

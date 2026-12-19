@@ -372,7 +372,15 @@ var varObject(T...)(T t) {
 }
 
 /+
-auto JSON() {
+var a = var.fromJson(i`[
+     $(bar),
+     $(arr)...,
+     foo: $(thing)
+]`);
++/
+
+/+
+auto JSON() { // or should i call it varBuilder ?
 	import arsd.core;
 	return AdHocBuiltStruct!"JSON"();
 }
@@ -440,10 +448,398 @@ unittest {
 		)))
 	;
 	+/
+	/+
+		varFromIes(i`
+			id: 5,
+			name: $("foo"),
+			orders: [
+				{
+					id: 1,
+					items: [
+						{ id: 100, quantity: 5 }
+					]
+				}
+			]
+		`);
+	+/
 
 	import arsd.core; writeln(a.toJson);
 }
 +/
+
+/++
+	Creates a [var] from an interpolated sequence with a Javascript-like syntax. You normally access this via `[var.this]` like `var a = iq{ ... }`.
+
+
+	If the string starts with [, it will be an array. Anything else is assumed to be an object. If the string starts with {, it must end with }.
+
+	Object entries come in the following forms:
+		"ident": value
+		ident: value
+		$(interp)
+		...$(interp)
+		"$(key)": value
+
+	`ident` must be made exclusively out of A-Z, a-z, 0-9, -, ., and _. Strings with other letters need to be done as `$("from D")` interpolated expressions.
+
+	Values here can be any json-like value or an $(interp). Note that variable keys must still be quoted and contain nothing else inside the quotes than the interpolated thing.
+
+	Object entries may be separated by commas, but it is not required. A trailing comma is allowed.
+
+	Array entries come in the following forms:
+		value
+		...$(interp)
+		$(interp)
+
+	Array entries must be separated by commas. A trailing comma is allowed.
+
+	Values can be any json-like value or an $(interp).
+
+	Json-like values are:
+		true
+		false
+		null
+		"ident"
+		base 10 number
+	No interpolated elements are allowed in any of the above.
+
+	Values can also have:
+		{ object entries }
+		[ array entries ]
+
+	History:
+		Added December 15, 2026
++/
+var varFromIes(Args...)(arsd.core.InterpolationHeader ihead, Args args, arsd.core.InterpolationFooter ifoot) {
+	static string ctCheck() {
+		try
+			varFromIesImpl(arsd.core.InterpolationHeader(), Args.init, arsd.core.InterpolationFooter());
+		catch(Throwable t)
+			return t.msg;
+		return null;
+	}
+	//enum error = ctCheck();
+	//static assert(error is null, error);
+
+	return varFromIesImpl(ihead, args, ifoot);
+}
+
+///
+unittest {
+	assert(varFromIes(i`{}`).toJson(false) == "{}");
+	assert(varFromIes(i`[]`).toJson(false) == "[]");
+
+	string a = "foo";
+	assert(varFromIes(i`{$(a)}`).toJson(false) == `{"a":"foo"}`);
+	assert(varFromIes(i`[$(a)]`).toJson(false) == `["foo"]`);
+	assert(varFromIes(i`[$(a), $(a)]`).toJson(false) == `["foo","foo"]`);
+	assert(varFromIes(i`{
+		array: [$(a)],
+		item: $(a)
+	}`).toJson(false) == `{"array":["foo"],"item":"foo"}`);
+
+	int[] arr = [1,2,3];
+	assert(varFromIes(i`[$(arr)]`).toJson(false) == `[[1,2,3]]`);
+	assert(varFromIes(i`[...$(arr)]`).toJson(false) == `[1,2,3]`);
+
+	assert(varFromIes(i`{"$(a)":true}`).toJson(false) == `{"foo":true}`);
+}
+
+// separate function so i can static assert it with dummy values too
+private var varFromIesImpl(Args...)(arsd.core.InterpolationHeader ihead, Args args, arsd.core.InterpolationFooter ifoot) {
+	import arsd.core : InterpolatedExpression, InterpolatedLiteral;
+
+	VarFromIesImpl impl;
+	impl.construct();
+
+	// FIXME: if it starts and ends with " we could just string concat.....
+
+	foreach(idx, arg; args) {
+		static if(is(typeof(arg) == InterpolatedExpression!code, string code)) {
+			impl.previousCode = code;
+		} else static if(is(typeof(arg) == InterpolatedLiteral!str, string str)) {
+			impl.feedInterpolatedLiteral(str);
+		} else {
+			if(__ctfe)
+				impl.feedValue(var.init);
+			else
+				impl.feedValue(var(arg));
+		}
+	}
+
+	impl.finalize();
+
+	return impl.ret;
+}
+
+
+private struct VarFromIesImpl {
+	string previousCode;
+
+	bool old;
+	void construct() {
+		if(!__ctfe) {
+			old = var.includeExplicitNullsWhenConvertingToJson;
+			var.includeExplicitNullsWhenConvertingToJson = true;
+		}
+	}
+	~this() {
+		if(!__ctfe) {
+			var.includeExplicitNullsWhenConvertingToJson = old;
+		}
+	}
+
+	static struct NestableState {
+		var v;
+		string currentKeyName;
+		bool isArray;
+	}
+
+	NestableState[] current;
+	var ret;
+	VarIesExpecting expecting;
+	bool inQuote;
+	bool spreading;
+	bool firstTokenProcessed;
+	bool firstTokenInjected;
+
+	static string useAsKey(string previousCode) {
+		// FIXME: find the last identifier-looking thing in the code string
+		return previousCode;
+	}
+
+	// FIXME: in teh spec maybe i should just make ALL values go through the D, including true, false, null, and other basic things.
+
+	void finalize() {
+		if(firstTokenInjected && current.length == 1 && current[$-1].isArray == false) // this is ok, implied {}
+			closeBracket();
+		if(current.length) {
+			throw new Exception("Unclosed " ~ (current[$-1].isArray ? "array" : "object"));
+		}
+	}
+
+	void commitValue(var arg) {
+		if(current.length == 0)
+			return;
+		auto key = current[$-1].currentKeyName;
+		if(key is null)
+			key = useAsKey(previousCode);
+		if(key is null)
+			assert(0);
+		if(!__ctfe) {
+			current[$-1].v[key] = var(arg);
+		}
+		current[$-1].currentKeyName = null;
+		previousCode = null;
+		expecting = VarIesExpecting.comma;
+
+	}
+
+	void feedValue(var arg) {
+		if(current[$-1].isArray) {
+			if(spreading) {
+				if(!__ctfe)
+				foreach(item; arg)
+					current[$-1].v.appendSingleValue(item);
+				spreading = false;
+			} else {
+				if(!__ctfe)
+				current[$-1].v.appendSingleValue(arg);
+			}
+			expecting = VarIesExpecting.comma;
+		} else {
+			if(spreading) {
+				assert(!inQuote);
+				assert(current[$-1].currentKeyName is null);
+				if(!__ctfe)
+				foreach(k, v; arg)
+					current[$-1].v[k] = v;
+
+				spreading = false;
+				expecting = VarIesExpecting.comma;
+			} else {
+				if(inQuote) {
+					assert(current[$-1].currentKeyName is null);
+					current[$-1].currentKeyName = arg.get!string;
+					expecting = VarIesExpecting.closeQuote;
+				} else {
+					commitValue(arg);
+				}
+			}
+		}
+	}
+
+	void notAllowedInQuote() {
+		if(inQuote)
+			throw new Exception("Only basic alphanumeric strings are allowed here; use `$(\"string\")` instead for more complex values");
+	}
+
+	void openBracket() {
+		notAllowedInQuote();
+		current ~= NestableState(var.emptyObject, null, false);
+	}
+
+	void closeBracket() {
+		notAllowedInQuote();
+		auto t = current[$-1];
+		current = current[0 .. $-1];
+		ret = t.v;
+		if(t.isArray)
+			throw new Exception("Mismatched brace");
+		commitValue(ret);
+	}
+
+	void feedInterpolatedLiteral(string str) {
+		foreach(token; TokenizedVarIes(str)) {
+			if(!firstTokenProcessed) {
+				firstTokenProcessed = true;
+				if(token != "{" && token != "[") {
+					firstTokenInjected = true;
+					// implicit object
+					openBracket();
+				}
+			}
+
+			if(expecting == VarIesExpecting.closeQuote && token != "\"")
+				throw new Exception("Expecting close quote, not " ~ token);
+			switch(token) {
+				case "[":
+					notAllowedInQuote();
+					current ~= NestableState(var.emptyArray, null, true);
+					expecting = VarIesExpecting.value;
+				break;
+				case "]":
+					notAllowedInQuote();
+					auto t = current[$-1];
+					current = current[0 .. $-1];
+					ret = t.v;
+					if(!t.isArray)
+						throw new Exception("Mismatched brace");
+					commitValue(ret);
+				break;
+				case "{":
+					openBracket();
+				break;
+				case "}":
+					closeBracket();
+				break;
+				case "\"":
+					inQuote = !inQuote;
+					if(expecting == VarIesExpecting.closeQuote)
+						expecting = VarIesExpecting.colon;
+				break;
+				case "...":
+					notAllowedInQuote();
+					spreading = true;
+				break;
+				case ":":
+					notAllowedInQuote();
+					if(expecting != VarIesExpecting.colon)
+						throw new Exception("unexpected colon");
+					expecting = VarIesExpecting.value;
+				break;
+				case ",":
+					notAllowedInQuote();
+					if(expecting != VarIesExpecting.comma)
+						throw new Exception("unexpected comma");
+					if(current[$-1].isArray)
+						expecting = VarIesExpecting.value;
+					else
+						expecting = VarIesExpecting.keyOrValue;
+				break;
+				default:
+					if(expecting == VarIesExpecting.keyOrValue) {
+						current[$-1].currentKeyName = token;
+						expecting = VarIesExpecting.colon;
+					} else if(expecting == VarIesExpecting.value) {
+						if(inQuote)
+							feedValue(var(token));
+						else
+						switch(token) {
+							case "null":
+								feedValue(var(null));
+							break;
+							case "true":
+								feedValue(var(true));
+							break;
+							case "false":
+								feedValue(var(false));
+							break;
+							default:
+								try {
+									import std.conv;
+									if(token.indexOf(".") == -1)
+										feedValue(var(to!long(token)));
+									else
+										feedValue(var(to!double(token)));
+									break;
+								} catch(ConvException) {}
+								throw new Exception("Value expected here, not " ~ token);
+						}
+					} else {
+						throw new Exception("Bad token: " ~ token);
+					}
+			}
+		}
+	}
+
+	private enum VarIesExpecting {
+		keyOrValue,
+		value,
+		comma,
+		colon,
+		closeQuote
+	}
+
+	private struct TokenizedVarIes {
+		string remaining;
+		string front;
+		this(string s) {
+			remaining = s;
+			popFront();
+		}
+
+		bool empty() {
+			return front.length == 0;
+		}
+
+		void popFront() {
+			front = null;
+			while(remaining.length) {
+				if(remaining[0] == ' ' || remaining[0] == '\t' || remaining[0] == '\n' || remaining[0] == '\r') {
+					remaining = remaining[1 .. $];
+					continue;
+				}
+				if(remaining[0] == '"' || remaining[0] == ',' || remaining[0] == '[' || remaining[0] == ']' || remaining[0] == '{' || remaining[0] == '}' || remaining[0] == ':') {
+					front = remaining[0 .. 1];
+					remaining = remaining[1 .. $];
+					break;
+				}
+
+				size_t idx;
+				while(idx < remaining.length && (
+					(remaining[idx] >= 'A' && remaining[idx] <= 'Z') ||
+					(remaining[idx] >= 'a' && remaining[idx] <= 'z') ||
+					(remaining[idx] >= '0' && remaining[idx] <= '9') ||
+					remaining[idx] == '-' ||
+					remaining[idx] == '.' ||
+					remaining[idx] == '_' ||
+					false
+				)) {
+					idx++;
+				}
+
+				if(idx) {
+					front = remaining[0 .. idx];
+					remaining = remaining[idx .. $];
+					break;
+				} else {
+					throw new Exception("Illegal chars at: " ~ remaining);
+				}
+			}
+		}
+	}
+}
 
 private double stringToNumber(string s) {
 	double r;
@@ -678,6 +1074,10 @@ struct var {
 			this = t;
 		else
 			this.opAssign(t);
+	}
+
+	public this(Args...)(arsd.core.InterpolationHeader ihead, Args args, arsd.core.InterpolationFooter ifoot) {
+		this = varFromIes(ihead, args, ifoot);
 	}
 
 	T opImplicitCast(T)() {
@@ -944,6 +1344,21 @@ struct var {
 
 	public size_t opDollar() {
 		return this.length().get!size_t;
+	}
+
+	/++
+		Appends a single value to an array, even if that value is itself an array.
+
+		If the lhs var is not an array, it throws.
+
+		History:
+			Added December 12, 2026
+	+/
+	public void appendSingleValue(var v) {
+		if(this.payloadType == Type.Array)
+			this._payload._array ~= v;
+		else
+			throw new Exception("cannot append to a non-array");
 	}
 
 	public var opOpAssign(string op, T)(T t) {
