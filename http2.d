@@ -4689,7 +4689,7 @@ public import arsd.core : WebSocketOpcode, WebSocketFrame;
 			$(PITFALL NOT IMPLEMENTED)
 
 		blocking_api =
-			The blocking API is best used when you only need basic functionality with a single connection.
+			The blocking API is not recommended. It is sometimes ok when you only need basic functionality with a single connection, but you're almost certainly better off setting the onclose, onmessage, onopen, and onerror delegate handlers instead.
 
 			---
 			WebSocketFrame msg;
@@ -4704,7 +4704,11 @@ public import arsd.core : WebSocketOpcode, WebSocketFrame;
 			try_to_process_more:
 			while(ws.isMessageBuffered()) {
 				auto msg = ws.waitForNextMessage();
-				// process msg
+
+				if(msg.opcode = WebSocketOpcode.close)
+					return; // it closed
+
+				// process other msgs too
 			}
 			if(ws.isDataPending()) {
 				ws.lowLevelReceive();
