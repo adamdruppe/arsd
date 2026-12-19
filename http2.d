@@ -5168,6 +5168,9 @@ class WebSocket : arsd.core.WebSocketBase {
 		if(readSet is null)
 			readSet = new SocketSet();
 
+		if(socket is null || !socket.isAlive)
+			throw new Exception("cannot use closed websocket");
+
 		version(with_openssl)
 		if(auto s = cast(SslClientSocket) socket) {
 			// select doesn't handle the case with stuff
