@@ -4758,8 +4758,12 @@ class WebSocket : arsd.core.WebSocketBase {
 
 	private void markError(Throwable t) {
 		error_ = t;
-		if(this.onerror)
+		if(this.onerror) {
 			this.onerror();
+		}
+		if(this.onclose) {
+			this.onclose(CloseEvent(CloseEvent.StandardCloseCodes.abnormalClosure, t.msg));
+		}
 
 		this.readyState_ = CLOSED;
 		llclose();
@@ -4933,11 +4937,15 @@ class WebSocket : arsd.core.WebSocketBase {
 			if(r < 0) {
 				if(wouldHaveBlocked())
 					return true;
-				else
-					throw new Exception(lastSocketError(socket));
+				else {
+					markError(new Exception(lastSocketError(socket)));
+					return true;
+				}
 			}
-			if(r == 0)
-				throw new Exception("unexpected connection termination");
+			if(r == 0) {
+				markError(new Exception("unexpected connection termination"));
+				return true;
+			}
 			//import std.stdio;writef("%s", cast(string) connectHandshakeBuffer[connectHandshakeBufferUsed.length .. connectHandshakeBufferUsed.length + r]);
 
 			connectHandshakeBufferUsed = connectHandshakeBuffer[0 .. connectHandshakeBufferUsed.length + r];
@@ -4950,14 +4958,18 @@ class WebSocket : arsd.core.WebSocketBase {
 			if(more()) return;
 
 		import std.algorithm;
-		if(!used.startsWith(cast(ubyte[]) "HTTP/1.1 101"))
-			throw new Exception("didn't get a websocket answer");// ~ cast(string) used[0..4]);
+		if(!used.startsWith(cast(ubyte[]) "HTTP/1.1 101")) {
+			markError(new Exception("didn't get a websocket answer"));// ~ cast(string) used[0..4]);
+			return;
+		}
 		// skip the status line
 		while(used.length && used[0] != '\n')
 			used = used[1 .. $];
 
-		if(used.length == 0)
-			throw new Exception("Remote server disconnected or didn't send enough information");
+		if(used.length == 0) {
+			markError(new Exception("Remote server disconnected or didn't send enough information"));
+			return;
+		}
 
 		if(used.length < 1)
 			if(more()) return;
@@ -5022,10 +5034,14 @@ class WebSocket : arsd.core.WebSocketBase {
 
 		connectionWorkState++; // now invalid
 
-		if(!isWebsocket)
-			throw new Exception("didn't answer as websocket");
-		if(!isUpgrade)
-			throw new Exception("didn't answer as upgrade");
+		if(!isWebsocket) {
+			markError(new Exception("didn't answer as websocket"));
+			return;
+		}
+		if(!isUpgrade) {
+			markError(new Exception("didn't answer as upgrade"));
+			return;
+		}
 
 		// FIXME: check protocol if config requested one
 		// FIXME: check accept for the right hash
@@ -5046,6 +5062,7 @@ class WebSocket : arsd.core.WebSocketBase {
 		if(receiveBufferUsedLength)
 			readyToRead(this);
 	}
+
 	private void pingNoArgs() { ping(); }
 	private void workOnConnect(bool isReadable, bool isWritable) {
 		// import arsd.core;writeln(connectionWorkState);
@@ -5063,8 +5080,8 @@ class WebSocket : arsd.core.WebSocketBase {
 						int32_t error;
 						int retopt = socket.getOption(SocketOptionLevel.SOCKET, SocketOption.ERROR, error);
 						if(retopt < 0 || error != 0) {
-							socket.close();
-							throw new Exception("Websocket connection failed - " ~ formatSocketError(error));
+							markError(new Exception("Websocket connection failed - " ~ formatSocketError(error)));
+							return;
 						}
 					}
 					sslConnectionWork:
@@ -5106,10 +5123,12 @@ class WebSocket : arsd.core.WebSocketBase {
 							waitForWrite();
 							return;
 						} else {
-							throw new Exception(lastSocketError(socket));
+							markError(new Exception(lastSocketError(socket)));
+							return;
 						}
 					} else if(r == 0) {
-						throw new Exception("unexpected write failure by eof while sending websocket handshake");
+						markError(new Exception("unexpected write failure by eof while sending websocket handshake"));
+						return;
 					} else {
 						sendBuffer = sendBuffer[r .. $];
 					}
@@ -5228,7 +5247,8 @@ class WebSocket : arsd.core.WebSocketBase {
 			//import core.stdc.errno; import std.stdio; writeln(errno);
 			if(r <= 0) {
 				// import std.stdio; writeln(GetLastError());
-				throw new Exception("Socket send failed:" ~ lastSocketError(socket));
+				markError(new Exception("Socket send failed:" ~ lastSocketError(socket)));
+				return;
 			}
 			d = d[r .. $];
 		}
@@ -5273,8 +5293,10 @@ class WebSocket : arsd.core.WebSocketBase {
 			throw new Exception("WebSocket not connected when trying to receive. Did you forget to call connect(); ?");
 		if (receiveBufferUsedLength == receiveBuffer.length)
 		{
-			if (receiveBuffer.length == config.maximumReceiveBufferSize)
-				throw new Exception("Maximum receive buffer size exhausted");
+			if (receiveBuffer.length == config.maximumReceiveBufferSize) {
+				markError(new Exception("Maximum receive buffer size exhausted"));
+				return false;
+			}
 
 			import std.algorithm : min;
 			receiveBuffer.length = min(receiveBuffer.length + config.initialReceiveBufferSize,
@@ -5287,6 +5309,7 @@ class WebSocket : arsd.core.WebSocketBase {
 			return true;
 		if(r <= 0) {
 			//import std.stdio; writeln(WSAGetLastError());
+			markError(new Exception(lastSocketError(socket)));
 			return false;
 		}
 		receiveBufferUsedLength += r;
