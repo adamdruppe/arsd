@@ -4737,15 +4737,15 @@ private struct InternalAttribute {
 	private InternalAttribute* next;
 	private uint totalLength;
 	private ushort keyLength;
-	private char[0] chars;
+	private char[512] chars; /+ the length here is really only a ctfe size limit, since it will allocate what it needs at runtime, whether more or less. might change alignment too but meh +/
 
 	// this really should be immutable tbh
 	inout(char)[] key() inout return {
-		return chars.ptr[0 .. keyLength];
+		return __ctfe ? chars[0 .. keyLength] : chars.ptr[0 .. keyLength];
 	}
 
 	inout(char)[] value() inout return {
-		return chars.ptr[keyLength .. totalLength];
+		return __ctfe ? chars[keyLength .. totalLength] : chars.ptr[keyLength .. totalLength];
 	}
 
 	static InternalAttribute* make(in char[] key, in char[] value) {
@@ -4756,7 +4756,7 @@ private struct InternalAttribute {
 		import core.memory;
 		// but this code is a bit better, notice we did NOT set the NO_SCAN attribute because of the presence of the next pointer
 		// (this can sometimes be a pessimization over the separate strings but meh, most of these attributes are supposed to be small)
-		auto obj = cast(InternalAttribute*) GC.calloc(InternalAttribute.sizeof + key.length + value.length);
+		auto obj = __ctfe ? new InternalAttribute : (cast(InternalAttribute*) GC.calloc(InternalAttribute.sizeof + key.length + value.length - chars.length));
 
 		// assert(key.length > 0);
 
