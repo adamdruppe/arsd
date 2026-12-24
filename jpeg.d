@@ -488,15 +488,15 @@ public:
   int begin_decoding () {
     if (m_ready_flag) return JPGD_SUCCESS;
     if (m_error_code) return JPGD_FAILED;
-    try {
+    //try {
       decode_start();
       m_ready_flag = true;
       return JPGD_SUCCESS;
-    } catch (Exception e) {
+    //} catch (Exception e) {
       //version(jpegd_test) {{ import core.stdc.stdio; stderr.fprintf("ERROR: %.*s...\n", cast(int)e.msg.length, e.msg.ptr); }}
-      version(jpegd_test) {{ import std.stdio; stderr.writeln(e.toString); }}
-    }
-    return JPGD_FAILED;
+      // version(jpegd_test) {{ import std.stdio; stderr.writeln(e.toString); }}
+    //}
+    // return JPGD_FAILED;
   }
 
   // Returns the next scan line.
@@ -1469,6 +1469,10 @@ private:
 
       if (ci >= m_comps_in_frame)
         stop_decoding(JPGD_BAD_SOS_COMP_ID);
+
+      for (int j = 0; j < i; j++)
+        if (m_comp_list.ptr[j] == ci)
+          stop_decoding(JPGD_BAD_SOS_COMP_ID);
 
       m_comp_list.ptr[i]    = ci;
       m_comp_dc_tab.ptr[ci] = (c >> 4) & 15;
@@ -3612,8 +3616,12 @@ public MemoryImage readJpegFromStream (scope JpegStreamReadFunc rfn) {
 
 
 // ////////////////////////////////////////////////////////////////////////// //
-/// decompress JPEG image from disk file.
-/// Returns null if loading failed for any reason.
+/++
+	decompress JPEG image from disk file.
+
+	History:
+		Prior to December 24, 2026, this returned `null` on jpeg decode error. It now throws an exception instead.
++/
 public MemoryImage readJpeg (const(char)[] filename) {
   import core.stdc.stdio;
 
@@ -3756,7 +3764,7 @@ version(jpegd_test) {
 import arsd.color;
 import arsd.png;
 
-void main (string[] args) {
+void maingg (string[] args) {
   import std.stdio;
   int width, height, comps;
   {
